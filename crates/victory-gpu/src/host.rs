@@ -11884,6 +11884,18 @@ mod batch {
     }
 }
 
+/// How many long frames get a line (`VICTORY_LONG_FRAMES`, 50,000 by
+/// default: hours of play at two a second; 5,000 ran out 20 minutes in).
+fn long_frames_told() -> u64 {
+    static TOLD_MOST: OnceLock<u64> = OnceLock::new();
+    *TOLD_MOST.get_or_init(|| {
+        std::env::var("VICTORY_LONG_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(50_000)
+    })
+}
+
 /// A frame that took 50 ms or more from the present before it, with what
 /// its own time went to (counters the second's line takes and clears are
 /// read here as they stand: a frame across that take shows less): to find
@@ -11903,7 +11915,7 @@ fn long_frame() {
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, before)) = last.replace((now, counts)) {
         let ms = now.duration_since(at).as_secs_f64() * 1000.0;
-        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 5000 {
+        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < long_frames_told() {
             let d: Vec<u64> = counts
                 .iter()
                 .zip(before)
