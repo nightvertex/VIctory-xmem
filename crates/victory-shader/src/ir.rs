@@ -695,7 +695,12 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     rename_with_order(blocks, wave64, vgprs, order)
 }
 
-fn rename_with_order(mut blocks: Vec<Block>, wave64: bool, vgprs: u16, order: Vec<usize>) -> Program {
+fn rename_with_order(
+    mut blocks: Vec<Block>,
+    wave64: bool,
+    vgprs: u16,
+    order: Vec<usize>,
+) -> Program {
     let (live_in, live_out) = liveness(&blocks, &order);
     let mut values = 0u32;
     let mut new_value = || {
@@ -1330,8 +1335,16 @@ fn prune_unreachable(blocks: &mut Vec<Block>) -> Vec<usize> {
                 *t = remap[*t];
             }
             Exit::Branch { taken, not_taken } => {
-                assert_ne!(remap[*taken], usize::MAX, "reachable taken target was pruned");
-                assert_ne!(remap[*not_taken], usize::MAX, "reachable fallthrough target was pruned");
+                assert_ne!(
+                    remap[*taken],
+                    usize::MAX,
+                    "reachable taken target was pruned"
+                );
+                assert_ne!(
+                    remap[*not_taken],
+                    usize::MAX,
+                    "reachable fallthrough target was pruned"
+                );
                 *taken = remap[*taken];
                 *not_taken = remap[*not_taken];
             }
