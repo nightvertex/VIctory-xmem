@@ -2607,6 +2607,47 @@ mod tests {
     }
 
     #[test]
+    fn pruning_remaps_both_branch_targets_past_a_dead_block() {
+        let block = |offset, exit| Block {
+            offset,
+            preds: Vec::new(),
+            phis: Vec::new(),
+            insts: Vec::new(),
+            exit,
+        };
+        let mut blocks = vec![
+            block(0, Exit::Jump(2)),
+            block(4, Exit::Jump(3)),
+            block(
+                8,
+                Exit::Branch {
+                    taken: 4,
+                    not_taken: 3,
+                },
+            ),
+            block(12, Exit::End),
+            block(16, Exit::End),
+        ];
+        link(&mut blocks);
+        prune_unreachable(&mut blocks);
+        assert_eq!(
+            blocks.iter().map(|b| b.offset).collect::<Vec<_>>(),
+            vec![0, 8, 12, 16]
+        );
+        assert_eq!(blocks[0].exit, Exit::Jump(1));
+        assert_eq!(
+            blocks[1].exit,
+            Exit::Branch {
+                taken: 3,
+                not_taken: 2,
+            }
+        );
+        assert_eq!(blocks[2].preds, vec![1]);
+        assert_eq!(blocks[3].preds, vec![1]);
+        assert_eq!(reverse_postorder(&blocks).len(), 4);
+    }
+
+    #[test]
     fn prune_unreachable_drops_dead_preds_and_stale_ssa_with_and_without_phis() {
         // Construct a reachable join whose second predecessor became unreachable and holds
         // out-of-range stale SSA values, exercising both no-phi and with-phi renaming.
