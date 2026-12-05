@@ -89,4 +89,6 @@
 //! 15: Clamp `record_slot` (incl. typed-buffer integer twins) and
 //! `record_carried` chunk handles against `VIEW_LIMIT` / `RECORD_TWINS - 1` so
 //! out-of-range or unaligned `RECORDS_SELF` loads cannot escape `HostHeap`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 15;
+//! 16: Unreachable CFG blocks pruned before SSA (old-main `31e7e781`, with
+//! `ccfd8463`; there the bump was `64ced94c`, TRANSLATOR_VERSION 20 to 21).
+pub const FORK_TRANSLATOR_REVISION: u32 = 16;
