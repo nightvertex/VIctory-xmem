@@ -1248,6 +1248,16 @@ enum DefLoc {
     Phi(u32, u32),
 }
 
+// Dead blocks may retain stale SSA values. Preserve the original separate
+// definition and phi namespaces for these exceptional programs.
+enum DefTables {
+    Dense(Vec<DefLoc>),
+    Sparse {
+        defs: Map<Value, (usize, usize)>,
+        phis: Map<Value, (usize, usize)>,
+    },
+}
+
 struct Lanes<'a> {
     p: &'a Program,
     within: Set<Key>,
@@ -1259,7 +1269,7 @@ struct Lanes<'a> {
     /// Per block, in predecessor order: (block, over its taken edge).
     incoming: Vec<Vec<(usize, bool)>>,
     /// Direct-indexed definition location (instruction or phi) per SSA `Value`.
-    locs: Vec<DefLoc>,
+    locs: DefTables,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: Set<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
@@ -1366,31 +1376,53 @@ impl<'a> Lanes<'a> {
         }
         let mut incoming = vec![Vec::new(); blocks.len()];
         let mut max_val = 0usize;
-        for block in blocks {
-            for phi in &block.phis {
-                max_val = max_val.max(phi.value.0 as usize + 1);
-            }
-            for inst in &block.insts {
-                for &(_, v) in &inst.writes {
-                    max_val = max_val.max(v.0 as usize + 1);
-                }
+        let mut sparse = order.len() != blocks.len();
+        // Live-ins belong to the value domain. Never size a dense table from NONE.
+        for value in p.inputs.iter().map(|&(_, v)| v).chain(
+            blocks.iter().flat_map(|block| {
+                block.phis.iter().map(|phi| phi.value).chain(
+                    block.insts.iter().flat_map(|inst| inst.writes.iter().map(|&(_, v)| v)),
+                )
+            }),
+        ) {
+            if value.0 == u32::MAX {
+                sparse = true;
+            } else {
+                max_val = max_val.max(value.0 as usize + 1);
             }
         }
-        // Live-in values have no local definition, but still belong to the value domain.
-        for &(_, v) in &p.inputs {
-            max_val = max_val.max(v.0 as usize + 1);
-        }
-        let mut locs = vec![DefLoc::None; max_val];
+        let mut locs = if sparse {
+            DefTables::Sparse {
+                defs: Map::default(),
+                phis: Map::default(),
+            }
+        } else {
+            DefTables::Dense(vec![DefLoc::None; max_val])
+        };
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
             }
             for (i, phi) in block.phis.iter().enumerate() {
-                locs[phi.value.0 as usize] = DefLoc::Phi(b as u32, i as u32);
+                match &mut locs {
+                    DefTables::Dense(slots) => {
+                        slots[phi.value.0 as usize] = DefLoc::Phi(b as u32, i as u32);
+                    }
+                    DefTables::Sparse { phis, .. } => {
+                        phis.insert(phi.value, (b, i));
+                    }
+                }
             }
             for (i, inst) in block.insts.iter().enumerate() {
                 for &(_, v) in &inst.writes {
-                    locs[v.0 as usize] = DefLoc::Inst(b as u32, i as u32);
+                    match &mut locs {
+                        DefTables::Dense(slots) => {
+                            slots[v.0 as usize] = DefLoc::Inst(b as u32, i as u32);
+                        }
+                        DefTables::Sparse { defs, .. } => {
+                            defs.insert(v, (b, i));
+                        }
+                    }
                 }
             }
         }
@@ -1450,31 +1482,42 @@ impl<'a> Lanes<'a> {
 
     #[inline]
     fn def_of(&self, v: Value) -> Option<(usize, usize)> {
-        match self.locs.get(v.0 as usize).copied() {
-            Some(DefLoc::Inst(b, i)) => Some((b as usize, i as usize)),
-            _ => None,
+        match &self.locs {
+            DefTables::Dense(slots) => match slots.get(v.0 as usize).copied() {
+                Some(DefLoc::Inst(b, i)) => Some((b as usize, i as usize)),
+                _ => None,
+            },
+            DefTables::Sparse { defs, .. } => defs.get(&v).copied(),
         }
     }
 
     #[inline]
     fn phi_of(&self, v: Value) -> Option<(usize, usize)> {
-        match self.locs.get(v.0 as usize).copied() {
-            Some(DefLoc::Phi(b, i)) => Some((b as usize, i as usize)),
-            _ => None,
+        match &self.locs {
+            DefTables::Dense(slots) => match slots.get(v.0 as usize).copied() {
+                Some(DefLoc::Phi(b, i)) => Some((b as usize, i as usize)),
+                _ => None,
+            },
+            DefTables::Sparse { phis, .. } => phis.get(&v).copied(),
         }
     }
 
     #[inline]
     fn def_block(&self, v: Value) -> Option<usize> {
-        match self.locs.get(v.0 as usize).copied() {
-            Some(DefLoc::Inst(b, _) | DefLoc::Phi(b, _)) => Some(b as usize),
-            _ => None,
+        match &self.locs {
+            DefTables::Dense(slots) => match slots.get(v.0 as usize).copied() {
+                Some(DefLoc::Inst(b, _) | DefLoc::Phi(b, _)) => Some(b as usize),
+                _ => None,
+            },
+            DefTables::Sparse { defs, phis } => {
+                defs.get(&v).or_else(|| phis.get(&v)).map(|&(b, _)| b)
+            }
         }
     }
 
     #[inline]
     fn has_phi(&self, v: Value) -> bool {
-        matches!(self.locs.get(v.0 as usize), Some(DefLoc::Phi(..)))
+        self.phi_of(v).is_some()
     }
 
     fn reset(&mut self) {
@@ -4079,6 +4122,36 @@ mod tests {
         ir::build(&code, wave64, 256).unwrap()
     }
 
+    #[test]
+    fn dead_ssa_values_keep_both_definition_namespaces() {
+        let mut p = build(&[0xBE82_0380, S_ENDPGM], false);
+        let v = Value(123);
+        let mut dead = p.blocks[0].clone();
+        dead.preds.clear();
+        dead.phis.clear();
+        dead.exit = Exit::End;
+        dead.insts[0].writes = vec![(Reg::S(2), v)];
+        p.blocks[0].phis.push(ir::Phi {
+            reg: Reg::S(2),
+            value: v,
+            args: Vec::new(),
+        });
+        p.blocks.push(dead);
+        let l = Lanes::new(&p).unwrap();
+        assert_eq!(l.def_of(v), Some((1, 0)));
+        assert_eq!(l.phi_of(v), Some((0, 0)));
+        assert_eq!(l.def_block(v), Some(1));
+        assert!(l.has_phi(v));
+    }
+
+    #[test]
+    fn none_ssa_value_does_not_size_dense_table() {
+        let mut p = build(&[0xBE82_0380, S_ENDPGM], false);
+        p.inputs.push((Reg::S(2), Value(u32::MAX)));
+        let l = Lanes::new(&p).unwrap();
+        assert!(matches!(l.locs, DefTables::Sparse { .. }));
+    }
+
     fn guarded(s: &Structured) -> usize {
         s.guards.iter().flatten().filter(|g| g.is_some()).count()
     }
@@ -5191,7 +5264,11 @@ mod tests {
         // exact BDD node table length matches fresh structuring without discovery residue.
         assert_eq!(
             s.bools.nodes.len(),
-            structure_wide(&p, &HashSet::from([999])).unwrap().bools.nodes.len(),
+            structure_wide(&p, &HashSet::from([999]))
+                .unwrap()
+                .bools
+                .nodes
+                .len(),
             "empty helped WQM path must match fresh BDD node table length"
         );
     }
