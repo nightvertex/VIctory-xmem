@@ -443,6 +443,16 @@ index 2fa163c..f3ac3c7 100644
  
                  /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
                   * Don't need to add more dstStages since it's already done by the commands above anyway. */
+@@ -15204,7 +15405,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
+
+     dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+
+-    vbo_invalidate_mask = ((1u << view_count) - 1u) << start_slot;
++    /* A full-range binding starts at slot zero and invalidates every slot. */
++    vbo_invalidate_mask = view_count == 32 ? UINT32_MAX : ((1u << view_count) - 1u) << start_slot;
+     dyn_state->dirty_vbos |= vbo_invalidate_mask;
+
+     if (invalidate)
 @@ -22792,13 +22993,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
  static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch, const D3D12_BUFFER_BARRIER *barrier)
