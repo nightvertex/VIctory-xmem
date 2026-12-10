@@ -418,9 +418,23 @@ fn dump_dir() -> Option<&'static PathBuf> {
 /// does not fill the disk.
 const DUMP_LIMIT: usize = 512;
 
+/// At most this many floats of an impulse response are read. The size comes
+/// from the title's description: with a wrong one, the cache key's hash, the
+/// rebuild and a dump would read past the response, as far as 16 GiB on.
+/// The title's longest response has 243,712 floats (2.5 s); this is 5.4 s.
+const MAX_IR_FLOATS: u32 = 0x8_0000;
+
+/// The impulse response a description names: empty when the pointer is null
+/// or the size is over [`MAX_IR_FLOATS`], so that nothing is read. A stream
+/// whose size is over the bound is then in no layout `convolve` knows, so it
+/// is not convolved, and over `PASS_IR_FLOATS`, so it does not pass either:
+/// it gives silence.
 fn ir_floats<'a>(ir: *const f32, floats: u32) -> &'a [f32] {
-    // SAFETY: the title's impulse response of `floats` floats, readable
-    // while its stream is active.
+    if ir.is_null() || floats > MAX_IR_FLOATS {
+        return &[];
+    }
+    // SAFETY: checked non-null; the title's impulse response of `floats`
+    // floats, readable while its stream is active.
     unsafe { std::slice::from_raw_parts(ir, floats as usize) }
 }
 
@@ -705,6 +719,61 @@ mod tests {
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
         assert_eq!(back, ir);
+    }
+
+    #[test]
+    fn a_response_is_read_only_within_its_bound() {
+        // Up to the bound the whole response is read; past it, nothing.
+        let ir = vec![0.25f32; MAX_IR_FLOATS as usize];
+        assert_eq!(ir_floats(ir.as_ptr(), MAX_IR_FLOATS).len(), ir.len());
+        assert!(ir_floats(ir.as_ptr(), MAX_IR_FLOATS + 1).is_empty());
+        assert!(ir_floats(std::ptr::null(), 0x800).is_empty());
+
+        // A mono convolution described with far more floats than there are
+        // is still activated, but reads none of them, so it is not convolved
+        // and does not pass: silence. The size is whole blocks, so unbounded
+        // the cache key would look for the end word 16 GiB on (`u32::MAX`
+        // would not do: `layout_key` refuses it as not whole blocks).
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                30,
+                0x80,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: 0xFFFF_F800,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(XDspActivate(dsp, &desc, &mut status, &mut stream), S_OK);
+        // SAFETY: the stream was just activated above.
+        assert!(unsafe { (*stream).convolver.is_none() && !(*stream).passes });
+        let input = vec![0.5f32; 0x400];
+        let mut output = vec![1f32; 0x400];
+        let command = Command {
+            gains: [1.0, 1.0],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        assert_eq!(
+            XDspSubmitCommand(stream, &command, std::ptr::null_mut()),
+            S_OK
+        );
+        assert!(output.iter().all(|&s| s == 0.0));
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
     #[test]
