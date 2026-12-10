@@ -131,6 +131,31 @@ fn cross_queue_join() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CROSS_QUEUE_JOIN").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SAME_QUEUE_JOIN=1` (unset or `0`: off): a submission taken along
+/// behind another of the same title queue, with no wait or value folded in
+/// between, goes in the same part, with no joint in front of it (upstream's
+/// rule since 0627ba69, which had no switch). Off, every submission taken
+/// along is a part of its own behind a joint, as before that commit.
+///
+/// Why it is off: a joint is what makes the earlier submission's writes seen
+/// by the later one (`crate::host::joint`). The title made two calls of
+/// `ExecuteCommandLists`, and the host's queue put an implicit full wait
+/// between them; joined into one call with no joint that wait is gone, and
+/// what stands for it is each list's own bookkeeping of what ran before its
+/// barriers, which begins anew with every list.
+fn same_queue_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_SAME_QUEUE_JOIN");
+        if on {
+            tracing::info!(
+                "submissions joined on one queue with nothing folded between them go without a joint (VICTORY_SAME_QUEUE_JOIN=1)"
+            );
+        }
+        on
+    })
+}
+
 struct Entry<W> {
     number: u64,
     queue: usize,
@@ -823,7 +848,9 @@ impl Work for Job {
                 // to `ALL_WORK`, so title barriers in `more` still wait for
                 // earlier lists); only insert a `joint()` across queue
                 // switches or after a folded Wait/Value.
-                if sync_pending || next_queue != last_queue {
+                // (That only with `VICTORY_SAME_QUEUE_JOIN=1`; without it
+                // every submission taken along gets its joint.)
+                if sync_pending || next_queue != last_queue || !same_queue_join() {
                     parts.push(order.len());
                 } else {
                     crate::host::note_same_queue_joint_skipped();
