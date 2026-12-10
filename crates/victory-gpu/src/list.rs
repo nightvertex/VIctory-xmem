@@ -2075,12 +2075,45 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// The cache action records nothing when the console BVH builder is off (host
 /// barriers already make shader memory visible); when the builder runs we keep
 /// the UAV barrier because its stages have no other barrier between them.
+///
+/// That with `VICTORY_SYNC_CACHE_BARRIER=0`; else the cache action is the
+/// wait of slot 130 ([`sync_cache_barrier`]).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    #[cfg(windows)]
+    if sync_cache_barrier() {
+        return sync_wait(this, flags, control, address, size);
+    }
     #[cfg(windows)]
     if crate::pipeline::builder_runs() {
         sync_uav(this, flags, control, address, size);
     }
     let _ = (this, flags, control, address, size);
+}
+
+/// `VICTORY_SYNC_CACHE_BARRIER` (on unless `0`): the title's cache action
+/// (slot 129) is a wait for earlier work as slot 130 is, a global UAV
+/// barrier, as before ffc372b4. `0`: nothing is recorded for it unless the
+/// console BVH builder runs, upstream's behaviour since that commit, which
+/// had no switch.
+///
+/// Why it is on: the title asks for the sync, and what it guards on the
+/// console is not known: "host barriers already make shader memory visible"
+/// holds where a host barrier stands between the writer and the reader, and
+/// the title's own barrier there may be this call. A list that asked for it
+/// and is submitted again without a reset keeps its barrier, as for slot 130
+/// (`List::syncs`).
+#[cfg(windows)]
+fn sync_cache_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SYNC_CACHE_BARRIER").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "the title's cache sync (slot 129) records no barrier unless the BVH builder runs (VICTORY_SYNC_CACHE_BARRIER=0)"
+            );
+        }
+        on
+    })
 }
 
 /// Wait for earlier work (slot 130, vt+0x420): a global UAV barrier.
