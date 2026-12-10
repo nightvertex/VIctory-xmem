@@ -2019,6 +2019,10 @@ struct PreludePlan {
         std::sync::Arc<crate::resource::Twin>,
         bool,
     )>,
+    /// An aliasing barrier for each upload that is a host texture's first
+    /// ([`first_upload_barrier`]), recorded before `to_copy`; empty with
+    /// `VICTORY_FIRST_UPLOAD_BARRIER=0`.
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     uploads: Vec<(crate::texture::PreludeUpload, (bool, u32))>,
@@ -2056,9 +2060,12 @@ impl PreludeJob {
                 }
                 {
                     #[cfg(feature = "diagnostics")]
-                    let _port = (!plan.to_copy.is_empty())
+                    let _port = (!plan.aliasing.is_empty() || !plan.to_copy.is_empty())
                         .then(|| rtstamps::port(|| list, "port: prelude barriers before"))
                         .flatten();
+                    if !plan.aliasing.is_empty() {
+                        list.ResourceBarrier(&plan.aliasing);
+                    }
                     HOST_BARRIERS[2].fetch_add(plan.to_copy.len() as u64, Ordering::Relaxed);
                     if !plan.to_copy.is_empty() {
                         list.ResourceBarrier(&plan.to_copy);
@@ -2190,6 +2197,34 @@ static JOINTS_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 
 pub(crate) fn note_same_queue_joint_skipped() {
     JOINTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `VICTORY_FIRST_UPLOAD_BARRIER` (on unless `0`): the first upload into a
+/// host texture is recorded behind an aliasing barrier that names it
+/// (planned in `HostList::plan_prelude`, recorded by `PreludeJob::record`
+/// after the joint and before the transitions to the copy states), as
+/// before 0627ba69. `0`: no such barrier, upstream's behaviour since that
+/// commit, which had no switch.
+///
+/// Why it is on: a texture cut from a pool block may lie where another did,
+/// and the barrier is what tells the host that the card's work on the old
+/// one is done with before the new one is written. Without it the only
+/// guard is the time a pool piece rests before it is given out again
+/// (`crate::pool`, 5 s): an argument about the clock, not about the card.
+/// What it costs is what upstream took it out for: vkd3d-proton drains for
+/// an aliasing barrier, on every submission that uploads a new texture.
+/// (The uploads ahead, `crate::texture::ahead`, record none.)
+fn first_upload_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_FIRST_UPLOAD_BARRIER").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!(
+                "first uploads into host textures go without an aliasing barrier (VICTORY_FIRST_UPLOAD_BARRIER=0)"
+            );
+        }
+        on
+    })
 }
 
 /// Summary of work before and after a joined submission boundary.
@@ -6802,6 +6837,10 @@ impl HostList {
         // newly allocated pooled texture; skipping `D3D12_RESOURCE_BARRIER_TYPE_ALIASING`
         // avoids full `ALL_COMMANDS` GPU drains and RTAS-batch flushes in vkd3d
         // on every direct-queue texture upload (matching `texture::ahead`).
+        // (That with `VICTORY_FIRST_UPLOAD_BARRIER=0`; else the barrier is
+        // recorded, [`first_upload_barrier`].)
+        let aliased = first_upload_barrier();
+        let mut aliasing = Vec::new();
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut copying: Option<std::collections::HashMap<usize, u32>> =
@@ -6834,9 +6873,25 @@ impl HostList {
                     }
                 }
             }
-            for (upload, _) in &uploads {
+            for (upload, (first_upload, _)) in &uploads {
                 let copy = &upload.copy;
                 let key = std::sync::Arc::as_ptr(copy) as usize;
+                // A texture cut from a block may lie where another did: what the card
+                // holds of that one is done with before the first upload into this one.
+                if aliased && *first_upload {
+                    aliasing.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                                // SAFETY: a borrowed pointer the barrier never releases; the
+                                // texture is held by `uploads`, which the plan keeps.
+                                pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                            }),
+                        },
+                    });
+                }
                 let real = copying
                     .get(&key)
                     .copied()
@@ -6892,6 +6947,7 @@ impl HostList {
         Some(PreludePlan {
             host_list: std::ptr::from_ref(self),
             syncs,
+            aliasing,
             to_copy,
             barriers,
             uploads,
