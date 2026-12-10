@@ -867,21 +867,77 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain one's fields,
+/// then a sampler feedback mip region (width, height, depth). The region
+/// starts in the four bytes of padding the plain description ends with, so
+/// this one is 64 bytes and those of a row lie 64 bytes apart. (Not the
+/// plain one with the region after it, which is 72: as that,
+/// [`allocation_info2`] read every description after the first 8 bytes
+/// further on than it lies, for each one before it.)
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+// Field for field the host's own type.
+#[cfg(windows)]
+const _: () = {
+    use std::mem::offset_of;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1 as Host;
+    assert!(size_of::<ResourceDesc1>() == size_of::<Host>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<Host>());
+    assert!(offset_of!(ResourceDesc1, dimension) == offset_of!(Host, Dimension));
+    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(Host, Alignment));
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(Host, Width));
+    assert!(offset_of!(ResourceDesc1, height) == offset_of!(Host, Height));
+    assert!(offset_of!(ResourceDesc1, depth_or_array_size) == offset_of!(Host, DepthOrArraySize));
+    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(Host, MipLevels));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(Host, Format));
+    assert!(offset_of!(ResourceDesc1, sample_count) == offset_of!(Host, SampleDesc.Count));
+    assert!(offset_of!(ResourceDesc1, sample_quality) == offset_of!(Host, SampleDesc.Quality));
+    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(Host, Layout));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(Host, Flags));
+    assert!(offset_of!(ResourceDesc1, mip_region) == offset_of!(Host, SamplerFeedbackMipRegion));
+};
+
+impl ResourceDesc1 {
+    /// The plain description it starts with.
+    fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -898,13 +954,11 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let count = if descs.is_null() { 0 } else { count as usize };
+    // SAFETY: the title passes `count` descriptions, 64 bytes apart (read as
+    // bytes: nothing here needs them aligned).
+    let descs = (0..count).map(|i| unsafe { descs.add(i).read_unaligned() }.plain());
+    let total = place(descs, |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -917,8 +971,8 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -926,7 +980,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -6276,6 +6330,111 @@ mod tests {
         );
         allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
         assert_eq!(info.size, u64::MAX);
+    }
+
+    /// Newer descriptions in a row lie 64 bytes apart, the mip region of
+    /// each in the plain description's last four bytes and the eight after
+    /// them: they are placed as their plain descriptions are.
+    #[test]
+    fn newer_descriptions_lie_64_bytes_apart() {
+        let plain = [buffer(100), texture(256, 256, 28, 0), buffer(3 * KIB_64)];
+        // As the title's memory holds them: 16 words each, the last three
+        // the region (which nothing says is zero).
+        let mut memory = [[0u32; 16]; 3];
+        for (words, d) in memory.iter_mut().zip(&plain) {
+            words[0] = d.dimension;
+            words[2] = d.alignment as u32;
+            words[3] = (d.alignment >> 32) as u32;
+            words[4] = d.width as u32;
+            words[5] = (d.width >> 32) as u32;
+            words[6] = d.height;
+            words[7] = u32::from(d.depth_or_array_size) | u32::from(d.mip_levels) << 16;
+            words[8] = d.format;
+            words[9] = d.sample_count;
+            words[10] = d.sample_quality;
+            words[11] = d.layout;
+            words[12] = d.flags;
+            words[13..].copy_from_slice(&[0x1111_1111, 0x2222_2222, 0x3333_3333]);
+        }
+        assert_eq!(size_of_val(&memory), 3 * 64);
+        let none = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
+        let nowhere = AllocationInfo1 {
+            offset: 0,
+            alignment: 0,
+            size: 0,
+        };
+        let mut expected = none;
+        allocation_info(&mut expected, std::ptr::null(), 0, 3, plain.as_ptr());
+        let (mut total, mut each) = (none, [nowhere; 3]);
+        let descs = memory.as_ptr().cast::<ResourceDesc1>();
+        allocation_info2(&mut total, std::ptr::null(), 0, 3, descs, each.as_mut_ptr());
+        assert_eq!(total, expected);
+        let second = footprint(&plain[1]).unwrap();
+        assert_eq!(
+            each,
+            [
+                AllocationInfo1 {
+                    offset: 0,
+                    alignment: KIB_64,
+                    size: KIB_64,
+                },
+                AllocationInfo1 {
+                    offset: KIB_64.next_multiple_of(second.alignment),
+                    alignment: second.alignment,
+                    size: second.size,
+                },
+                AllocationInfo1 {
+                    offset: (KIB_64.next_multiple_of(second.alignment) + second.size)
+                        .next_multiple_of(KIB_64),
+                    alignment: KIB_64,
+                    size: 3 * KIB_64,
+                },
+            ]
+        );
+        assert_eq!(total.size, each[2].offset + each[2].size);
+        // The same at an address that is no multiple of 8, and without the
+        // places asked for.
+        #[repr(align(8))]
+        struct Shifted([u32; 1 + 3 * 16]);
+        let mut shifted = Shifted([0; 1 + 3 * 16]);
+        shifted.0[1..].copy_from_slice(memory.as_flattened());
+        let descs = shifted.0[1..].as_ptr().cast::<ResourceDesc1>();
+        assert_eq!(descs as usize % 8, 4);
+        let (mut again, mut each_again) = (none, [nowhere; 3]);
+        allocation_info2(
+            &mut again,
+            std::ptr::null(),
+            0,
+            3,
+            descs,
+            each_again.as_mut_ptr(),
+        );
+        assert_eq!((again, each_again), (total, each));
+        let mut alone = none;
+        allocation_info2(
+            &mut alone,
+            std::ptr::null(),
+            0,
+            3,
+            descs,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(alone, total);
+        // None at all: nothing is read.
+        let mut empty = none;
+        let no_descs = std::ptr::null();
+        allocation_info2(
+            &mut empty,
+            std::ptr::null(),
+            0,
+            3,
+            no_descs,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(empty.size, 0);
     }
 
     #[test]
