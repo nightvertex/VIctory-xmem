@@ -2385,7 +2385,8 @@ const TARGETS_WORLD_FLOOR: u64 = 768 << 20;
 #[cfg(any(windows, test))]
 const WORLD_DRAWS_PER_FRAME: u64 = 1_000;
 /// Duration below [`WORLD_DRAWS_PER_FRAME`] before treating the title as
-/// having left the world (restoring the full pre-world reserve for the next load).
+/// having left the world (restoring the full pre-world reserve for the next load,
+/// unless it has latched: [`TargetsRoomTracker::latched`]).
 #[cfg(any(windows, test))]
 const WORLD_LEAVE_MS: u64 = 5_000;
 /// Minimum frames between draw-rate samples to avoid single-frame jitter.
@@ -2401,6 +2402,11 @@ struct TargetsRoomTracker {
     world_since: Option<u64>,
     non_world_since: Option<u64>,
     in_world: bool,
+    /// Set when [`Self::kept`] first gives 0 because the targets have settled
+    /// (upstream 0627ba69's `SETTLED`). From then on `kept` gives 0 whatever the
+    /// targets and the draws do: a later growth during play, and a return to a
+    /// menu or a reload, do not bring the reserve back.
+    latched: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -2414,10 +2420,14 @@ impl TargetsRoomTracker {
             world_since: None,
             non_world_since: None,
             in_world: false,
+            latched: false,
         }
     }
 
     fn kept(&mut self, targets: u64, frames: u64, drawn: u64, now: u64) -> u64 {
+        if self.latched {
+            return 0;
+        }
         if targets >= self.last_targets.saturating_add(TARGETS_SETTLE_STEP) {
             self.last_targets = targets;
             self.grew_at = now;
@@ -2449,6 +2459,7 @@ impl TargetsRoomTracker {
         let above_legacy = targets >= TARGETS_ROOM_MOST / 2;
         let above_world = self.in_world && targets >= TARGETS_WORLD_FLOOR;
         if settled && (above_legacy || above_world) {
+            self.latched = true;
             0
         } else {
             TARGETS_ROOM_MOST.saturating_sub(targets)
@@ -2456,24 +2467,42 @@ impl TargetsRoomTracker {
     }
 }
 
+/// The reserve [`TargetsRoomTracker::kept`] gives for what the targets hold
+/// now. Once it has latched to 0 it stays 0, and callers read that without
+/// the tracker's lock: [`room`] asks at each pass of `heap_textures` and every
+/// 32 MiB it uploads, not only through [`room_flags_lately`]'s 100 ms cache.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    // `TargetsRoomTracker::latched` as stored under the lock, where it is set
+    // and never cleared; nothing else is read with it. Seen set, 0 is what the
+    // tracker would give; seen clear late, the lock is taken and it gives 0.
+    static LATCHED: AtomicBool = AtomicBool::new(false);
+    if LATCHED.load(Relaxed) {
+        return 0;
+    }
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
     // Once render targets have settled (no >= 64 MiB growth for `TARGETS_SETTLE_MS`),
-    // return the unused reserve back to the texture budget (Vertex / HotScarlett).
+    // return the unused reserve back to the texture budget (Vertex / HotScarlett), and
+    // latch it there for good (0627ba69) so later small RT resizes during play do not
+    // re-impose a ~1.2 GiB phantom reserve and trigger full-table eviction sweeps while
+    // gigabytes of VRAM remain free.
     static TRACKER: std::sync::Mutex<TargetsRoomTracker> =
         std::sync::Mutex::new(TargetsRoomTracker::new());
     let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.kept(
+    let kept = tracker.kept(
         targets,
         crate::frame::current(),
         crate::draw::drawn(),
         crate::host::now_ms(),
-    )
+    );
+    if tracker.latched {
+        LATCHED.store(true, Relaxed);
+    }
+    kept
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -6187,9 +6216,9 @@ mod tests {
         );
 
         // 2. Series S 720p in-world sequence (~1,260 MiB, ~1,200-3,500 draws/frame):
-        //    stays reserved while settling, releases at 20 s, stays released in smaller
-        //    interiors (~1,200 draws/f), re-arms on +64 MiB growth, and restores full
-        //    reserve after 5 s back in a menu/reload (<1,000 draws/frame).
+        //    stays reserved while settling, releases at 20 s and latches there (0627ba69):
+        //    stays released in smaller interiors (~1,200 draws/f), after a +64 MiB growth,
+        //    and after 5 s back in a menu/reload (<1,000 draws/frame).
         let mut s720 = TargetsRoomTracker::new();
         // Pre-world menu (652 MiB, 80 draws/f)
         assert_eq!(
@@ -6210,34 +6239,30 @@ mod tests {
             s720.kept(1_260 * MIB, frames, drawn, 29_999),
             TARGETS_ROOM_MOST - 1_260 * MIB
         );
-        // At 20.000 s: both targets and world settled -> released to 0
+        // At 20.000 s: both targets and world settled -> released to 0, and latched
         frames += 10;
         drawn += 10 * 3_500;
         assert_eq!(s720.kept(1_260 * MIB, frames, drawn, 30_000), 0);
+        assert!(s720.latched);
         // Small interior (~1,200 draws/f) and slow <64 MiB creep stay released
         frames += 150;
         drawn += 150 * 1_200;
         assert_eq!(s720.kept(1_320 * MIB, frames, drawn, 36_000), 0);
-        // Crossing +64 MiB step re-arms reserve for 20 s
+        // Latched: crossing the +64 MiB step no longer re-arms the reserve
         frames += 10;
         drawn += 10 * 3_500;
-        assert_eq!(
-            s720.kept(1_324 * MIB, frames, drawn, 40_000),
-            TARGETS_ROOM_MOST - 1_324 * MIB
-        );
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 40_000), 0);
         frames += 10;
         drawn += 10 * 3_500;
         assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 60_000), 0);
-        // Leaving world to menu/save reload (<1,000 draws/f for 5 s) restores full reserve
+        // Latched: leaving the world to a menu/save reload (<1,000 draws/f for 5 s) no
+        // longer restores the reserve either
         frames += 10;
         drawn += 10 * 400;
         assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 61_000), 0);
         frames += 150;
         drawn += 150 * 80;
-        assert_eq!(
-            s720.kept(1_324 * MIB, frames, drawn, 66_000),
-            TARGETS_ROOM_MOST - 1_324 * MIB
-        );
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 66_000), 0);
 
         // 3. Legacy 1080p/1440p path (>=1,536 MiB) behaves identically to main even without world flag.
         let mut hi = TargetsRoomTracker::new();
@@ -6246,6 +6271,76 @@ mod tests {
             TARGETS_ROOM_MOST - 2_350 * MIB
         );
         assert_eq!(hi.kept(2_350 * MIB, 0, 0, 30_000), 0);
+        // and latches as upstream's `SETTLED` does: a later growth of 100 MiB keeps 0
+        assert_eq!(hi.kept(2_450 * MIB, 0, 0, 31_000), 0);
+
+        // 4. Before the reserve has latched, a +64 MiB growth still restarts the 20 s and
+        //    leaving the world still takes the 768 MiB floor away.
+        let mut early = TargetsRoomTracker::new();
+        // In the world (3,500 draws/f) from 10 s, at 1,260 MiB
+        frames = 10;
+        drawn = 10 * 3_500;
+        assert_eq!(
+            early.kept(1_260 * MIB, frames, drawn, 10_000),
+            TARGETS_ROOM_MOST - 1_260 * MIB
+        );
+        // +64 MiB at 25 s: the 20 s start again there
+        frames += 450;
+        drawn += 450 * 3_500;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 25_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        // 30 s: in the world for 20 s, but grown 5 s ago
+        frames += 150;
+        drawn += 150 * 3_500;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 30_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        // A menu (80 draws/f) from 40 s: out of the world at 45 s, as the targets reach
+        // 20 s without growth; not released, not latched
+        frames += 300;
+        drawn += 300 * 80;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 40_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        frames += 150;
+        drawn += 150 * 80;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 45_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        assert!(!early.latched);
+        // Back in the world from 50 s: released and latched 20 s on
+        frames += 150;
+        drawn += 150 * 3_500;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 50_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        frames += 600;
+        drawn += 600 * 3_500;
+        assert_eq!(early.kept(1_324 * MIB, frames, drawn, 70_000), 0);
+        assert!(early.latched);
+
+        // 5. Before the world, a 1,500 MiB menu (under the 1,536 MiB legacy floor, over the
+        //    768 MiB world floor) keeps the reserve however long it stays, and does not latch.
+        let mut menu_hi = TargetsRoomTracker::new();
+        assert_eq!(
+            menu_hi.kept(1_500 * MIB, 10, 10 * 80, 1_000),
+            TARGETS_ROOM_MOST - 1_500 * MIB
+        );
+        assert_eq!(
+            menu_hi.kept(1_500 * MIB, 3_610, 3_610 * 80, 61_000),
+            TARGETS_ROOM_MOST - 1_500 * MIB
+        );
+        assert_eq!(
+            menu_hi.kept(1_500 * MIB, 7_210, 3_610 * 80 + 3_600 * 400, 121_000),
+            TARGETS_ROOM_MOST - 1_500 * MIB
+        );
+        assert!(!menu_hi.latched);
     }
 
     type Release = extern "system" fn(This) -> u32;
