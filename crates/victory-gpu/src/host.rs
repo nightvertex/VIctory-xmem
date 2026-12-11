@@ -3634,23 +3634,26 @@ fn bvh_writes_of(runs: &[&HostList]) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Whether any in-flight GPU submission may write title memory overlapping
-/// `[start, end)` (either via placed writes/sections or shader readbacks).
-pub(crate) fn in_flight_writes_touch(start: usize, end: usize) -> bool {
-    if start >= end {
-        return false;
+/// What the flights in the air may write of title memory, as it stands
+/// now ([`Line::written`], the writes in place of [`PLACED_WRITES`]): whether
+/// that touches the `bytes` at an address. For the pass that reads its
+/// uploads before its list is submitted (`crate::texture::early`): the
+/// submission that reads such memory waits for those flights first
+/// ([`late_blocked`], [`reads_under_placed`]).
+pub(crate) fn written_in_the_air() -> impl Fn(usize, usize) -> bool {
+    let written = line().written.clone();
+    let flights: Vec<_> = PLACED_WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    move |at, bytes| {
+        touches(&written, at, at + bytes)
+            || flights
+                .iter()
+                .any(|f| touches(&f.ranges, at, at + bytes) || f.sections.touches(at, at + bytes))
     }
-    let placed_hit = {
-        let flights = PLACED_WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        flights
-            .iter()
-            .any(|f| touches(&f.ranges, start, end) || f.sections.touches(start, end))
-    };
-    if placed_hit {
-        return true;
-    }
-    let line = line();
-    touches(&line.written, start, end)
 }
 
 fn reads_under_placed(runs: &[&HostList]) -> bool {
@@ -7766,37 +7769,24 @@ impl HostList {
         self.deferred().copies.push(Step::Texture(upload));
     }
 
+    /// The staging buffers of the uploads asked of the list so far
+    /// ([`HostList::defer_texture`]), in the order they were asked for
+    /// (`VICTORY_PASS_REFRESH`, `crate::texture::early`).
+    pub(crate) fn deferred_textures(&self) -> Vec<std::sync::Arc<crate::texture::Staging>> {
+        self.deferred()
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::Texture(upload) => Some(upload.staging.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether anything waits for the list's submission: a list without is
     /// not worth sending.
     pub(crate) fn has_steps(&self) -> bool {
         !self.deferred().copies.is_empty()
-    }
-
-    /// Pre-refreshes background texture staging buffers recorded on this closed
-    /// rider list (called on the `texture pass` thread before enqueueing to
-    /// `victory-submit`), skipping any texture whose title memory overlaps an
-    /// in-flight GPU write so `reads_under_placed` ordering is preserved.
-    pub(crate) fn pre_refresh_textures(&self) {
-        let stagings: Vec<std::sync::Arc<crate::texture::Staging>> = {
-            let d = self.deferred();
-            d.copies
-                .iter()
-                .filter_map(|step| match step {
-                    Step::Texture(upload) => Some(upload.staging.clone()),
-                    _ => None,
-                })
-                .collect()
-        };
-        let ready: Vec<std::sync::Arc<crate::texture::Staging>> = stagings
-            .into_iter()
-            .filter(|staging| {
-                let (at, len) = staging.memory();
-                !in_flight_writes_touch(at, at.saturating_add(len))
-            })
-            .collect();
-        for staging in ready {
-            staging.refresh_background();
-        }
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`

@@ -17,6 +17,7 @@
 
 pub(crate) mod action_memory;
 pub(crate) mod ahead;
+pub(crate) mod early;
 pub(crate) mod ledger;
 pub(crate) mod pass;
 
@@ -2272,6 +2273,20 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// Whether this is a staging buffer made for one upload ([`Staging::once`])
+    /// that nothing was read into yet: its first refresh reads the texture
+    /// whole and detiles it, and no later one does anything
+    /// (`VICTORY_PASS_REFRESH`, [`early`]).
+    pub(crate) fn unread(&self) -> bool {
+        self.once.load(std::sync::atomic::Ordering::Relaxed)
+            && self
+                .last
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hash
+                .is_none()
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     pub(crate) fn part(&self, i: usize) -> (u32, u32) {
@@ -2313,10 +2328,13 @@ impl Staging {
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
-    /// Like [`Staging::refresh`], called on the background `texture pass`
-    /// thread ahead of submission so `victory-submit` does not pay the detile
-    /// cost; records bytes without touching `PREPARING[2]` (which
-    /// `Batch::refresh_spans` deltas on `victory-submit`).
+    /// Like [`Staging::refresh`], called by the uploads ahead's workers
+    /// ([`ahead`]) ahead of submission so `victory-submit` does not pay the
+    /// detile cost; records bytes without touching `PREPARING[2]` (which
+    /// `Batch::refresh_spans` deltas on `victory-submit`). (The
+    /// `texture pass` thread called it too, for every texture its list
+    /// uploads; that pass now reads its uploads by [`early`] instead,
+    /// `VICTORY_PASS_REFRESH`.)
     pub(crate) fn refresh_background(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let _texture = crate::timeline::span("a texture's background refresh");

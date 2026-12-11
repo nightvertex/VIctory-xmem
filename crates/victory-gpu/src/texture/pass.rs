@@ -173,7 +173,19 @@ fn run() {
                 };
                 rider.list.close();
                 if rider.list.has_steps() {
-                    rider.list.pre_refresh_textures();
+                    // The textures it uploads, read and detiled here and not by
+                    // the submission it goes in front of
+                    // (`VICTORY_PASS_REFRESH`; nothing with the switch off,
+                    // `crate::texture::early`).
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::texture::early::read(&rider.list)
+                    }))
+                    .is_err()
+                    {
+                        crate::host::fail(format_args!(
+                            "the texture-slot pass's reading of its uploads panicked"
+                        ));
+                    }
                     READY
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
