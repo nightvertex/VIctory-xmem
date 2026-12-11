@@ -160,39 +160,28 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    use texture::{Dimension, Swizzle, TextureDesc};
+    use texture::{Dimension, Resource, Texture};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         TEXTURE_2D => Dimension::Tex2d,
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
-        0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
-        0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
-        0 => Swizzle::SW_4KB_S,
-        1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
-    };
-    texture::Texture::for_gpu(
-        &TextureDesc {
+    Texture::of(
+        &Resource {
             dimension,
             width: u32::try_from(desc.width).ok()?,
             height: desc.height,
             depth_or_array: u32::from(desc.depth_or_array_size),
             mips: u32::from(desc.mip_levels),
             format: desc.format,
-            samples: desc.sample_count.max(1),
-            swizzle,
+            samples: desc.sample_count,
+            layout: desc.layout,
+            flags: desc.flags,
         },
         crate::console::current().pipes(),
-        0,
     )
     .ok()
 }
@@ -323,6 +312,16 @@ pub(crate) fn target_format(format: u32) -> u32 {
         }
     }
     format
+}
+
+/// Returns `(width, height, sample_count)` of a title resource for live VRS safety checks.
+#[cfg(windows)]
+pub(crate) fn target_info(this: This) -> Option<(u64, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some((d.width, d.height, d.sample_count.max(1)))
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in
@@ -1526,7 +1525,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     {
         return 0;
     }
-    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1) else {
         return 0;
     };
     let layout = &t.planes[0].layout;
@@ -1572,7 +1571,7 @@ fn mapped_mip_inner(desc: &ResourceDesc, address: u64, first: u32) -> Option<(u3
     {
         return None;
     }
-    let t = texture_layout(desc).filter(|t| t.planes.len() == 1)?;
+    let t = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
     if !layout.addressable() {
         return None;
@@ -1657,7 +1656,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-            let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+            let Some(t) = texture_layout(&d).filter(|t| t.empty.is_none() && t.planes.len() == 1) else {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
@@ -2878,7 +2877,10 @@ pub(crate) fn card_accounting(
         for &(memory, desc, bytes) in &copies {
             c[0] += 1;
             c[1] += bytes;
-            let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+            let Some(layout) = texture_layout(&desc)
+                .filter(|t| t.empty.is_none())
+                .map(|t| t.planes[0].layout.clone())
+            else {
                 c[6] += 1;
                 continue;
             };
@@ -3016,6 +3018,7 @@ pub(crate) fn card_accounting(
     if std::thread::Builder::new()
         .name("card accounting".into())
         .spawn(move || {
+            crate::cores::pin_background_worker("card accounting");
             crate::cores::set_background_priority(true);
             walk();
         })
@@ -3265,7 +3268,7 @@ fn desc_bytes_from(desc: &ResourceDesc, first: u32) -> Option<u64> {
     if first == 0 {
         return Some(whole);
     }
-    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1) else {
         return Some(whole);
     };
     let layout = &t.planes[0].layout;
@@ -3432,7 +3435,7 @@ fn title_excess_plan(
     {
         return None;
     }
-    let t = texture_layout(desc).filter(|t| t.planes.len() == 1)?;
+    let t = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
     if !layout.addressable() {
         return None;
@@ -4134,11 +4137,15 @@ pub(crate) fn let_go_idle() {
                 .and_then(|p| fate.get(p.block()).copied())
                 .unwrap_or(Fate::Kept)
         };
-        // Evict idle textures from BOTH `Fate::Emptied` and `Fate::WaitedOut`
-        // blocks so draining blocks do not stay pinned by idle textures.
+        // Evict idle textures from `Fate::Emptied` blocks always, and from
+        // `Fate::WaitedOut` blocks only when admission is closed (`!open`),
+        // avoiding premature eviction/re-upload churn on 8 GiB VRAM systems.
         let to_empty: Vec<usize> = idle
             .iter()
-            .filter(|i| fate_of(i) != Fate::Kept)
+            .filter(|i| {
+                let f = fate_of(i);
+                f == Fate::Emptied || (!open && f == Fate::WaitedOut)
+            })
             .map(|i| i.at)
             .collect();
         for chunk in to_empty.chunks(EVICT_CHUNK) {
@@ -4903,7 +4910,7 @@ fn host_texture_in(
         && casts.is_empty()
         && d.sample_count <= 1
         && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| t.planes[0].layout.addressable())
+        && texture_layout(desc).is_some_and(|t| t.empty.is_none() && t.planes[0].layout.addressable())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture_with_growth(
@@ -5712,6 +5719,9 @@ pub(crate) fn title_texture(
         return None;
     }
     let t = texture_layout(&r.desc)?;
+    if t.empty.is_some() {
+        return None;
+    }
     let [plane] = &t.planes[..] else {
         return None;
     };
@@ -7393,6 +7403,175 @@ mod tests {
     /// texture. A copy the host does not allow ends the test (with the
     /// debug layer's message under `VICTORY_D3D12_DEBUG=1` in a diagnostics
     /// build).
+    #[cfg(windows)]
+    #[test]
+    fn full_depth_clear_eliminates_dead_twin_copy() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let host = crate::host::host().expect("D3D12 host");
+        let null = std::ptr::null();
+        let desc = ResourceDesc { flags: 6, ..texture(512, 512, 55, 1) };
+        let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(55),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        };
+        for _ in 0..2 {
+        for candidate in [false, true] {
+            for (earlier_read, producer) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut depth = null;
+                assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0x10,
+                    null.cast(), &RESOURCE_IIDS[0], &mut depth), S_OK);
+                let texture = host_resource(depth).expect("host depth");
+                let twin = twin(depth).expect("depth twin");
+                let copy = host_copy(depth).expect("retained depth");
+                // Initialize both resources with known contents before establishing the prior state.
+                use std::sync::atomic::Ordering::Relaxed;
+                let setup = host.new_list().expect("prior producer");
+                setup.settle(&copy, 0x10);
+                unsafe { setup.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
+                    D3D12_CLEAR_FLAG_DEPTH, if producer { 0.0 } else { 0.5 }, 0, None) };
+                let (zero, data) = host.upload_buffer(524288).expect("prior twin upload");
+                unsafe { data.write_bytes(0, 524288); }
+                setup.keep(&zero);
+                setup.settle(&twin.colour, 0x400);
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(53), Width: 512, Height: 512, Depth: 1, RowPitch: 1024,
+                    },
+                };
+                let placed = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let sub = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                unsafe { setup.list.CopyTextureRegion(&sub(&twin.colour.texture), 0, 0, 0, &placed(&zero), None); }
+                setup.close();
+                host.execute(&[&setup]);
+                drop(setup);
+                // Both copies agree for producer=true; otherwise the twin is authoritative.
+                twin.behind.store(if producer { 0 } else { 1 }, Relaxed);
+                let list = host.new_list().expect("clear list");
+                let old_read = if earlier_read {
+                    assert!(list.twin_use(depth, false, false));
+                    let rb = host.read_back_buffer(524288).expect("prior reader readback");
+                    list.settle(&copy, 0x800);
+                    unsafe { list.list.CopyTextureRegion(&placed(&rb), 0, 0, 0, &sub(texture), None); }
+                    Some(rb)
+                } else { None };
+                if producer {
+                    // Actual same-list GPU producer writes known zero texels to the twin.
+                    assert!(list.twin_use(depth, true, true));
+                    let (upload, data) = host.upload_buffer(524288).expect("producer upload");
+                    unsafe { data.write_bytes(0, 524288); }
+                    list.keep(&upload);
+                    list.settle(&twin.colour, 0x400);
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&upload) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT(53), Width: 512, Height: 512, Depth: 1, RowPitch: 1024,
+                                },
+                            },
+                        },
+                    };
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+                    list.twins_written();
+                }
+                let copies = TWINS[2].load(Relaxed);
+
+                if candidate { assert!(list.twin_clear(depth, texture, Some(&view), 1, 1.0, 0)); } else { assert!(list.twin_use(depth, false, true)); }
+
+                let needs = earlier_read || (!candidate && !producer);
+                let recorded = TWINS[2].load(Relaxed) - copies;
+                assert_eq!(recorded, u64::from(producer && !candidate));
+                assert_eq!(list.test_twin_clear_state(), vec![([needs, producer], [Some(false), Some(true)])]);
+                // Time real recording and submission, not the test-only state oracle above.
+
+                list.settle(&copy, 0x10);
+                unsafe { list.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
+                    D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
+                list.close();
+
+
+                host.execute(&[&list]);
+
+
+                assert_eq!(twin.behind.load(std::sync::atomic::Ordering::Relaxed), 2);
+                // A real read before the clear must see the old authoritative contents.
+                if let Some(rb) = &old_read {
+                    unsafe {
+                        let mut data = std::ptr::null_mut();
+                        rb.Map(0, None, Some(&mut data)).unwrap();
+                        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 524288);
+                        assert!(bytes.iter().all(|&b| b == 0), "prior reader observed stale or cleared depth");
+                        rb.Unmap(0, None);
+                    }
+
+                }
+
+                // Next recording consumes the new contents of the twin.
+                let next = host.new_list().expect("consumer");
+                assert!(next.twin_use(depth, true, false));
+                next.settle(&twin.colour, 0x800);
+                let rb = host.read_back_buffer(524288).expect("readback");
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&rb) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT(53), Width: 512, Height: 512, Depth: 1, RowPitch: 1024,
+                            },
+                        },
+                    },
+                };
+                unsafe { next.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
+                next.close();
+                host.execute(&[&next]);
+                unsafe {
+                    let mut data = std::ptr::null_mut();
+                    rb.Map(0, None, Some(&mut data)).unwrap();
+                    let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 524288);
+                    for row in 0..512 { assert_eq!(&bytes[row*1024..row*1024+1024], &[255; 1024]); }
+                    rb.Unmap(0, None);
+                }
+
+
+                // Partial, invalid and missing DSV cases must retain the old read need.
+                for (flags, z, rects, v) in [(1, 0.5, 1, Some(&view)), (2, 0.5, 0, Some(&view)), (1, f32::NAN, 0, Some(&view)), (1, 0.5, 0, None)] {
+                    let fallback = host.new_list().expect("fallback");
+                    assert!(fallback.twin_clear(depth, texture, v, flags, z, rects));
+                    assert_eq!(fallback.test_twin_clear_state()[0].0, [true, false]);
+                }
+                drop(next);
+                drop(list);
+                object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth);
+            }
+        }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_depth_texture_and_its_twin_copy_into_each_other() {

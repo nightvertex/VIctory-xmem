@@ -695,6 +695,7 @@ fn wake_decoder() {
                 .spawn(|| {
                     #[cfg(windows)]
                     {
+                        victory_gpu::cores::pin_background_worker("victory XMA decoder");
                         use windows_sys::Win32::System::Threading::{
                             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
                         };

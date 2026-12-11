@@ -48,6 +48,16 @@ VICTORY_FULLSCREEN_RES=
 # label: Black bars on wide screens
 VICTORY_PILLARBOX=
 
+# Native ultrawide / custom aspect-ratio patching (21:9, 32:9, 16:10) on build
+# 1.0.2.1; allows custom <w>x<h> values in VICTORY_OUTPUT (e.g. 3440x1440).
+# choices: 0|1
+# label: Native ultrawide
+VICTORY_ULTRAWIDE=
+
+# Optional HUD scale multiplier when VICTORY_ULTRAWIDE=1 (0.8 to 1.5).
+# label: Ultrawide HUD scale
+VICTORY_HUD_SCALE=
+
 # FSR 4 to the output size (needs ./setup.sh fsr4).
 # choices: quality|balanced|performance
 # label: FSR 4 upscaling
@@ -62,9 +72,20 @@ VICTORY_FSR_HOST=
 # label: FSR sharpening
 VICTORY_FSR_SHARPNESS=0.0
 
+# Intel XeSS Super Resolution to the output size (needs ./setup.sh xess; overrides
+# VICTORY_FSR when set; runs on AMD RDNA 2/3/4 via DP4a shaders).
+# choices: aa|ultra-quality|quality|balanced|performance
+# label: Intel XeSS upscaling
+VICTORY_XESS=
+
+# Intel XeSS for the title's own upscaling at its own sizes, any profile
+# (needs ./setup.sh xess; works on Series S 720p -> 1080p too).
+# label: Intel XeSS for the game's upscaler
+VICTORY_XESS_HOST=
+
 # Internal render scale for the game's built-in upscaler when VICTORY_FSR is off
-# (0.5 to 1.0; unset is 2/3, 1.0 renders native at 2560x1440 and below; at 3840x2160
-# scales above 0.67 exceed the title's 2,199 MiB render-target heap and fall back to 2/3).
+# (0.5 to 1.0; unset is 2/3, 1.0 renders true native; at 3840x2160 scales above
+# 0.67 automatically expand Pool 2 and transient page budgets — 16 GiB+ VRAM recommended).
 # choices: 0.5|0.67|0.75|0.85|1.0
 # label: Built-in render scale
 VICTORY_RENDER_SCALE=
@@ -87,10 +108,10 @@ VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
 
-# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
-# Decided at start; needs an HDR display and a surface that presents HDR
-# (e.g. gamescope --hdr-enabled), else the frame goes out as SDR.
-# Peak brightness told to the game: VICTORY_HDR_NITS (1000).
+# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020
+# (including two-plane 4K SDR HUD compositing). Decided at start; needs an HDR
+# display with native Wayland (VICTORY_WAYLAND=1) or gamescope --hdr-enabled,
+# else the frame goes out as SDR. Peak brightness: VICTORY_HDR_NITS (1000).
 # label: HDR output
 VICTORY_HDR=
 
@@ -98,6 +119,27 @@ VICTORY_HDR=
 # choices: 400|600|800|1000|1500|2000
 # label: HDR peak brightness
 VICTORY_HDR_NITS=1000
+
+# Native Wayland Wine driver (bypass XWayland). Enables direct Wayland VRR
+# and desktop HDR10 without gamescope on Proton builds with winewayland.drv.
+# Ignored inside gamescope unless --expose-wayland is active.
+# choices: 0|1
+# label: Native Wayland
+VICTORY_WAYLAND=
+
+# Primary monitor connector when VICTORY_WAYLAND=1 (e.g. DP-1, HDMI-1).
+# Leave unset or auto for automatic selection.
+# choices: auto|DP-1|DP-2|DP-3|HDMI-1|HDMI-A-1|HDMI-2|eDP-1
+# label: Wayland primary monitor
+VICTORY_WAYLAND_MONITOR=
+
+# Vulkan swapchain present mode for VRR and frame pacing (vkd3d-proton).
+# auto leaves vkd3d-proton's default (MAILBOX on Wayland, recommended for VRR);
+# mailbox avoids compositor wait stalls under VRR; fifo caps at refresh rate
+# with strict 1:1 scanout; immediate allows tearing where supported.
+# choices: auto|mailbox|fifo|immediate|fifo_relaxed|fifo_latest_ready
+# label: Present mode (VRR)
+VICTORY_PRESENT_MODE=
 
 # Ray tracing (0: off).
 # label: Ray tracing
@@ -163,18 +205,29 @@ VICTORY_LOW_VOLUMETRIC=
 # label: Volumetric quality
 VICTORY_VOLUMETRIC_QUALITY=
 
-# Tree LOD quality (0: low, 3: ultra).
-# choices: 0|1|2|3
+# Tree LOD quality (0: low, 1: med, 2: high, 3: ultra, title: stock console
+# default). Unset defaults to Ultra (3) on Series X to push the 3D-to-impostor
+# switch farther out and reduce roadside tree popping; Series S stays stock.
+# choices: 0|1|2|3|title
 # label: Tree quality
 VICTORY_TREE_QUALITY=
 
-# Tree tessellation off.
-# choices: 0
+# Direct multiplier for the tree 3D-to-impostor switch distance (0.25 to 4.0).
+# Unset follows Tree quality (1.0 med, 1.5 high, 2.0 ultra).
+# choices: 0.5|1.0|1.5|2.0|2.5|3.0|4.0
+# label: Tree 3D distance scale
+VICTORY_TREE_DIST_SCALE=
+
+# Tree trunk/branch tessellation (0: off, 1: on). Unset leaves the title's own
+# (off on Series X).
+# choices: 0|1
 # label: Tree tessellation
 VICTORY_TREE_TESS=
 
-# Foliage distance tier (0: low).
-# choices: 0
+# Foliage and tree-impostor quality tier (0: low, 1: med, 2: high, 3: ultra,
+# title: stock console default). Unset defaults to Ultra (3) on Series X to
+# unlock the sharpest octahedral tree impostor mip tier; Series S stays stock.
+# choices: 0|1|2|3|title
 # label: Foliage distance
 VICTORY_FOLIAGE_TIER=
 
@@ -215,12 +268,19 @@ VICTORY_GLASS_DIRT_OPACITY=
 # label: Fix frosted glass lines
 VICTORY_KILL_CONTINUE=
 
-# Weather cycle: game follows story and seasons; varied cycles all weather
-# types on the game clock (Darner / VI-Patch). Restart required. Benchmarks
-# and benchmark routes always retain the stock weather logic.
-# choices: game|varied
+# Weather: game leaves the title untouched; fix repairs the title's 3 schedule
+# bugs in place while keeping story and seasons (PengVIn #1209); varied cycles
+# all weather types on the game clock (Darner / VI-Patch). Restart required.
+# Benchmarks and benchmark routes always retain the stock weather logic.
+# choices: game|fix|varied
 # label: Weather
 VICTORY_WEATHER=game
+
+# Hardware Variable Rate Shading (off by default; UI, MSAA, quad-mask, screen
+# passes, and unsafe pixel shaders always stay 1x1).
+# choices: off|native|opaque_1x2|opaque_2x1|blended|opaque_1x2_blended_1x2|opaque_1x2_blended_2x2|force_opaque_2x2|force_opaque_2x2_blended_2x2
+# label: Hardware VRS
+VICTORY_VRS=off
 
 # group: Performance
 
@@ -267,6 +327,11 @@ VICTORY_PAGES_SEEN=0
 # label: Compact texture memory
 VICTORY_POOL_MOVE=1
 
+# Opt-in zero-alloc AVX2 64 KiB BCn texture detiling (default off; preserves the
+# legacy detile path by default; aimed at low-power or CPU-limited systems).
+# label: AVX2 BCn texture detiling
+VICTORY_DETILE_AVX2=
+
 # Share GPU-written mips with compatible placed views.
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=
@@ -290,6 +355,13 @@ VICTORY_WARM=
 # label: Pipeline preparation processes
 VICTORY_WARM_JOBS=
 
+# Threads that translate graphics commands during play. Automatic uses up to 10
+# threads. Try a lower count if the game still stutters once pipelines are ready.
+# Changes apply the next time you launch the game.
+# choices: 1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16
+# label: Command-list workers
+VICTORY_LIST_JOBS=
+
 # 1: sync each prepared pipeline's file to the disk as it is written (slower;
 # a file a power cut leaves short fails its hash and is made again anyway).
 # label: Sync prepared pipelines
@@ -307,11 +379,19 @@ VICTORY_KEEP_HOST_BUFFERS=
 VICTORY_CROSS_QUEUE_JOIN=1
 
 # CPU thread placement: fast binds title threads to the fastest / largest-L3
-# cores on hybrid or dual-CCD CPUs and passes masks through on uniform CPUs;
-# free drops all title affinity masks; title maps Xbox cores 0-13 on >=14-core CPUs.
+# cores and pins background workers to secondary cores on hybrid or dual-CCD
+# CPUs, while passing valid masks through on uniform CPUs; free drops all
+# title affinity masks and worker pinning; title maps Xbox cores 0-13 on >=14-core CPUs.
 # choices: fast|free|title
 # label: CPU thread placement
 VICTORY_CORES=fast
+
+# Parallel title command-recording worker threads on build 1.0.2.1: auto picks
+# 8 on >=24 logical CPUs, 6 on 20-23, and built-in 5 below 20; 5 leaves the
+# title untouched.
+# choices: auto|5|6|7|8
+# label: Recording threads
+VICTORY_RECORDING_THREADS=auto
 
 # Shaders find a texture's view at the places its record carries instead of
 # hashing its key; 0: off, 2: typed buffers too. Shaders are prepared again
@@ -371,11 +451,19 @@ VICTORY_HW_RT_REFIT=1
 # label: Hardware RT: shared blocks
 VICTORY_HW_RT_ARENA=1
 
-# Hardware ray tracing: updatable structures the title stopped updating are
-# built again compact (much smaller) until it updates them again. On by default
-# with hardware ray tracing; 0 disables.
+# Hardware ray tracing: idle updatable structures are rebuilt compactly when
+# VRAM pressure warrants compaction (auto on 8-12 GB GPUs; skipped on 16-24 GB
+# cards with ample headroom). 1 forces on; 0 disables.
+# choices: auto|1|0
 # label: Hardware RT: compact idle structures
-VICTORY_HW_RT_DEMOTE=1
+VICTORY_HW_RT_DEMOTE=auto
+
+# Hardware ray tracing: BLAS compaction policy (`auto` compacts only when VRAM
+# is tight, skipping unnecessary compaction copies on 16-24 GB cards; `1`
+# always compacts; `0` disables compaction).
+# choices: auto|1|0
+# label: Hardware RT: BLAS compaction
+VICTORY_HW_RT_COMPACT=auto
 
 # Hardware ray tracing: sparse blocks of long-lived structures are emptied
 # into fuller ones and given back to the card. Experimental.
@@ -398,11 +486,11 @@ VICTORY_HW_RT_NAMED=
 # label: Hardware RT: list kept structures
 VICTORY_HW_RT_NAMED_DUMP=
 
-# Hardware ray tracing: the title's own structure builder runs only for the
-# builds whose size the title reads back. Experimental; a program left on the
-# software walk then shows a wrong picture (counted in the log).
+# Hardware ray tracing: the title's own GPU structure builder is skipped when
+# lifted HWRT shaders trace host structures instead (with GPU-synthesized 8-byte
+# postbuild sizes). On by default with hardware ray tracing; 0 disables.
 # label: Hardware RT: lean builder
-VICTORY_HW_RT_LEAN_BUILDER=
+VICTORY_HW_RT_LEAN_BUILDER=1
 
 # Hardware ray tracing, diagnostic: 0 finds and counts the structure walks but
 # lifts none (every program keeps its software walk). On by default with

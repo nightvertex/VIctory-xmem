@@ -136,6 +136,19 @@ pub const USER_PIXEL_SAMPLES: u32 = 0x10F;
 /// extent, origin, direction and inverse direction (ten floats); four
 /// dwords back. The host's shader compiler makes the instruction of it.
 pub const OP_BVH64_INTERSECT_RAY: u32 = 0x5642_4836;
+/// Custom DXIL opcodes lowered directly to RADV SPIR-V extensions by our
+/// patched `dxil-spirv` + RADV (`set_host_radv`).
+pub const OP_RADV_FMA_F16: u32 = 0x5641_4C03;
+pub const OP_RADV_PACK_2XF16: u32 = 0x5641_4C09;
+pub const OP_RADV_F32_TO_F16_LO: u32 = 0x5641_4C0A;
+pub const OP_RADV_PACK_2XF16_RTZ: u32 = 0x5641_4C0B;
+pub const OP_RADV_UMUL24: u32 = 0x5641_4C0C;
+pub const OP_RADV_IMUL24: u32 = 0x5641_4C0D;
+pub const OP_RADV_BYTE_PERM: u32 = 0x5641_4C0E;
+pub const OP_RADV_ALIGNBIT: u32 = 0x5641_4C0F;
+pub const OP_RADV_ALIGNBYTE: u32 = 0x5641_4C10;
+pub const OP_RADV_TEX_GATHER: u32 = 0x5654_4701;
+pub const OP_RADV_CUBE_RAW: u32 = 0x5643_4201;
 
 pub const USER_RECORDS: u32 = 0x107;
 pub const RECORDS_SPACE: u32 = 0x40_0000;

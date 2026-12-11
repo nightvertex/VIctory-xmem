@@ -30,9 +30,14 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list5: std::sync::OnceLock<Option<ID3D12GraphicsCommandList5>>,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// Something is held: barriers, or an indirect execution.
     any: AtomicBool,
+    /// Specifically whether `run` holds a pending indirect execution, so
+    /// pure pipeline-state updates (`RSSetShadingRate`) can flush a held
+    /// draw without flushing held barriers or locking when none is pending.
+    has_run: AtomicBool,
     held: Mutex<Held>,
     /// An indirect execution held back for the next ones to join
     /// (`crate::indirect::merge`).
@@ -43,8 +48,10 @@ impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         Self {
             list,
+            list5: std::sync::OnceLock::new(),
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
+            has_run: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
             run: Mutex::new(None),
         }
@@ -54,6 +61,7 @@ impl Rec {
     /// the list for anything else, with the records that joined it by then.
     pub(crate) fn hold(&self, run: crate::indirect::merge::Held) {
         *self.run.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+        self.has_run.store(true, Relaxed);
         self.any.store(true, Relaxed);
     }
 
@@ -79,7 +87,38 @@ impl Rec {
 
     /// The execution held back is dropped, not recorded: the list is reset.
     pub(crate) fn forget(&self) {
+        self.has_run.store(false, Relaxed);
         *self.run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Records `RSSetShadingRate` without flushing held barriers.
+    ///
+    /// `RSSetShadingRate` is pure dynamic pipeline state: it does not depend on
+    /// resource barriers (which still flush via [`Rec::deref`] before the next
+    /// draw/dispatch/copy). Only a pending held indirect execution (`has_run`)
+    /// is flushed first so that held draw executes under the previous shading
+    /// rate; when no indirect execution is held, this takes zero locks and
+    /// preserves any batched barriers intact.
+    pub(crate) fn set_shading_rate(
+        &self,
+        rate: D3D12_SHADING_RATE,
+        combiners: Option<&[D3D12_SHADING_RATE_COMBINER; 2]>,
+    ) {
+        use windows::core::Interface;
+        let Some(list) = self.list5.get_or_init(|| self.list.cast().ok()).as_ref() else {
+            return;
+        };
+        if self.has_run.load(Relaxed) {
+            self.has_run.store(false, Relaxed);
+            if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                run.record(&self.list);
+            }
+        }
+        // SAFETY: an open command list; when `Some`, `combiners` points to 2 valid D3D12 combiners.
+        // Passing `None` (`NULL`) is required on D3D12 VRS Tier 1 devices.
+        unsafe {
+            list.RSSetShadingRate(rate, combiners.map(|c| c.as_ptr()));
+        }
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
@@ -131,6 +170,7 @@ impl Rec {
     /// barriers in one call.
     fn flush(&self) {
         self.any.store(false, Relaxed);
+        self.has_run.store(false, Relaxed);
         if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() {
             run.record(&self.list);
         }

@@ -45,14 +45,6 @@ class GamescopePage(Gtk.Box):
         self._installed: bool | None = None
         self._version = ""
 
-        self._hdr_banner = Adw.Banner(
-            title="Warning: HDR is currently broken — it prevents the game from booting and does not work.",
-            button_label="Turn Off HDR",
-            revealed=False,
-        )
-        self._hdr_banner.connect("button-clicked", self._on_disable_hdr)
-        self.append(self._hdr_banner)
-
         page = ResponsivePage()
         self.append(page)
 
@@ -132,13 +124,9 @@ class GamescopePage(Gtk.Box):
         # --- Features ---
         feat_group = Adw.PreferencesGroup(title="Features")
         self._hdr_row = make_switch_row(
-            "HDR Output (Broken)",
-            "--hdr-enabled. Warning: HDR is currently broken — it does not work and prevents the game from booting.",
+            "HDR Output",
+            "--hdr-enabled. Enables an HDR10 surface inside Gamescope (pair with HDR10 Output = On in Game Settings).",
         )
-        hdr_chip = Gtk.Label(label="Broken", valign=Gtk.Align.CENTER)
-        hdr_chip.add_css_class("impact-chip")
-        hdr_chip.add_css_class("impact-chip-error")
-        self._hdr_row.add_suffix(hdr_chip)
         self._vrr_row = make_switch_row("Variable Refresh Rate", "--adaptive-sync. For FreeSync displays.")
         self._tearing_row = make_switch_row(
             "Allow Tearing", "--immediate-flips. Lowest latency, at the cost of tearing."
@@ -287,9 +275,6 @@ class GamescopePage(Gtk.Box):
 
     # --- signal handlers ---
 
-    def _on_disable_hdr(self, _banner: Adw.Banner) -> None:
-        self._hdr_row.set_active(False)
-
     def _on_preset_selected(self, *_args: object) -> None:
         if self._loading:
             return
@@ -315,7 +300,6 @@ class GamescopePage(Gtk.Box):
 
     def _refresh_derived(self) -> None:
         opts = self._opts
-        self._hdr_banner.set_revealed(bool(opts.hdr))
         self._options_box.set_sensitive(opts.enabled)
         self._preset_row.set_sensitive(opts.enabled)
         for row in (self._window_row, self._output_row, self._refresh_row, self._filter_row,

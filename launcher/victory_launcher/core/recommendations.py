@@ -126,10 +126,11 @@ def render_scale_exceeds_4k_budget(
 ) -> bool:
     """Return True when `VICTORY_RENDER_SCALE` exceeds 0.67 at 4K on Series X.
 
-    Series X's fixed 2,199 MiB write-combined GPU heap is sized for 2560x1440
-    internal render targets (3840x2160 * 2/3). Above 0.67 at 4K without active
-    FSR 4 (including when deps/fsr4/ DLLs are missing), startup clears the
-    scale back to default 2/3 instead of letting the title hit +0x2219650 (#1017).
+    Internal render sizes above 2560x1440 automatically expand Pool 2 (up to
+    3,223 MiB) and transient pages (up to 1,498 MiB), unlocking native 4K
+    (#1017) on GPUs with 16 GiB+ VRAM. Returns True so the UI can show a VRAM
+    advisory (or remind the user that Built-in Render Scale is inactive while
+    FSR 4 is enabled).
     """
     cons = (console or "").strip().lower()
     if cons == "series-s":

@@ -1546,17 +1546,16 @@ fn process_runs(
         for &(first, len) in &split[j_start..j_end] {
             let end = (first + len).min(count);
             if let Some(at) = copy {
+                // Hold `TSHARP_SYNC` shared once per sub-run (<= max_run slots)
+                // instead of bouncing the global RwLock cache line every 64 slots
+                // across parallel workers while preserving all three UAF invariants.
+                let _tsharp_guard =
+                    tsharp.then(|| TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner()));
                 let mut pos = first;
                 while pos < end {
                     let batch = (end - pos).min(CHUNK as u32) as usize;
                     let off = pos as usize * 32;
                     let bytes = batch * 32;
-                    // Hold `TSHARP_SYNC` shared across each 64-slot chunk so
-                    // `propagate_dirty_tsharps` (exclusive write lock) cannot
-                    // clear dirty bits between `read_canon_desc` and `write_slot_32`
-                    // or clobber a slot reassigned by `told_at_words`.
-                    let _tsharp_guard =
-                        tsharp.then(|| TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner()));
                     // 1. Copy title slots into L1-resident stack buffer (single read of title RAM).
                     // SAFETY: title heap holds `count` 32-byte slots; `buf_ptr` holds `CHUNK`.
                     unsafe { copy_slots((start as usize) + off, buf_ptr as usize, bytes) };

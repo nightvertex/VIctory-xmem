@@ -91,6 +91,8 @@ fn kind(name: &str) -> usize {
     let k = |s: &str| KINDS.iter().position(|k| *k == s).expect("kind");
     match n {
         "unary" | "binary" | "tertiary" | "unaryBits" | "legacyF16ToF32" | "legacyF32ToF16"
+        | "radvFmaF16" | "radvPack2xF16" | "radvF32ToF16Lo" | "radvPack2xF16Rtz"
+        | "radvUMul24" | "radvIMul24" | "radvBytePerm" | "radvAlignBit" | "radvAlignByte"
         | "isSpecialFloat" | "dot2" | "dot3" | "dot4" | "quaternary" => k("math_call"),
         "bufferLoad" | "rawBufferLoad" => k("buffer_load"),
         "cbufferLoadLegacy" | "cbufferLoad" => k("cbuffer_load"),
@@ -104,6 +106,8 @@ fn kind(name: &str) -> usize {
         _ if n.starts_with("textureLoad")
             || n.starts_with("sample")
             || n.starts_with("textureGather")
+            || n.starts_with("radvTexGather")
+            || n.starts_with("radvCubeRaw")
             || n.starts_with("calculateLOD") =>
         {
             k("texture_read")

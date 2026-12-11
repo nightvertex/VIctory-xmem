@@ -27,7 +27,8 @@
 //! vehicle create task type, the task held strongly until it is done, the
 //! vehicle then taken out of it.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,6 @@ natives! {
     TASK_VEHICLE_DRIVE_TO_COORD = "TASK_VEHICLE_DRIVE_TO_COORD", 0x9A62_8858_1D5D_55D0, 0x44C_9120;
     CREATE_VEHICLE = "VI_CREATE_VEHICLE_ASYNC", 0xE964_9529_58DE_F7B3, 0x4A8_0260;
     SET_CLOCK_TIME = "SET_CLOCK_TIME", 0x04D2_1127_C5AD_3A60, 0x3CD_69A0;
-    PAUSE_CLOCK = "PAUSE_CLOCK", 0x6D40_C881_B2E5_A6F3, 0x3CD_53C0;
     SET_WEATHER_TYPE = "SET_WEATHER_TYPE", 0x01F6_A4A5_A6E8_B0E5, 0x3E9_20D0;
     REQUEST_COLLISION_AT_COORD = "REQUEST_COLLISION_AT_COORD", 0x9D5F_CC36_F5C8_DF0E, 0x446_9E80;
     SET_MAX_WANTED_LEVEL = "SET_MAX_WANTED_LEVEL", 0x11DC_91E6_D75B_42D3, 0x3E9_0B70;
@@ -94,6 +94,11 @@ natives! {
 const PLAYER_PED_ID_PROLOGUE: [u8; 14] = [
     0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xce,
 ];
+
+/// Build 1.0.2.1 global frame counter (`u32`) in `.data`, used to short-circuit
+/// repeated `PLAYER_PED_ID` calls within the same game frame without invoking
+/// SEH-guarded natives.
+const FRAME_NUMBER_RVA: usize = 0xa94_37ac;
 
 /// Spawning (1.0.2.1): the strong handle helpers `(holder, object)` and
 /// `(holder)`, the vehicle create task type (its record hash), the model
@@ -153,6 +158,7 @@ static SETUP_BEGAN: AtomicBool = AtomicBool::new(false);
 /// The route ended (stopped after a fault): the hook only passes calls on.
 static DONE: AtomicBool = AtomicBool::new(false);
 static LAST_FRAME: AtomicI64 = AtomicI64::new(-1);
+static LAST_FAST_FRAME: AtomicU32 = AtomicU32::new(u32::MAX);
 static STATE: Mutex<Option<Driver>> = Mutex::new(None);
 /// Where the last fault caught by the guard was.
 static FAULT_AT: AtomicUsize = AtomicUsize::new(0);
@@ -470,12 +476,10 @@ fn seat(ped: Entity, vehicle: Entity) -> Step<()> {
     .map(drop)
 }
 
-/// Noon, the clock stopped, and clear (`sunny`) weather held, for the
-/// same light on every run. SET_CLOCK_TIME and SET_WEATHER_TYPE are
-/// behaviour-checked in the NativeDB; PAUSE_CLOCK is corroborated.
+/// Noon and clear (`sunny`) weather held, for consistent lighting across runs.
+/// `PAUSE_CLOCK` is deliberately avoided: it can hang the title.
 fn fix_time_and_weather() -> Step<()> {
     call(SET_CLOCK_TIME, &[int(12), int(0), int(0), flag(false)])?;
-    call(PAUSE_CLOCK, &[flag(true), flag(false)])?;
     // instant, and held until CLEAR_WEATHER_TYPE_PERSIST
     call(
         SET_WEATHER_TYPE,
@@ -492,7 +496,7 @@ fn fix_time_and_weather() -> Step<()> {
     // No police: a chase (the flight and the spawned car can draw one) would
     // make every run different.
     call(SET_MAX_WANTED_LEVEL, &[int(0)])?;
-    tracing::info!("bench route: time 12:00 (clock paused), weather sunny (held), no wanted level");
+    tracing::info!("bench route: time 12:00, weather sunny (held), no wanted level");
     Ok(())
 }
 
@@ -819,6 +823,8 @@ struct Driver {
     /// The elected game script thread, and the frame it was last seen.
     chosen: Option<(i64, i64)>,
     election: Option<(i64, Vec<(i64, i64, i64)>)>,
+    /// Cached `token_for(VEHICLE_TASK)` eligibility per script thread id.
+    qualified: HashMap<i64, bool>,
     /// The route has started (the vehicle is ready and the route clock is on).
     started: bool,
     /// The elected thread ended after the route started.
@@ -832,14 +838,15 @@ impl Driver {
             phase: Phase::WaitPlayer,
             chosen: None,
             election: None,
+            qualified: HashMap::new(),
             started: false,
             thread_lost: false,
         }
     }
 
     /// Whether `thread` is the one to step in, at `frame` (ViceHook's
-    /// election: the thread calling on the most of 60 frames).
-    fn elected(&mut self, frame: i64, thread: i64) -> bool {
+    /// election: the eligible thread calling on the most of 60 frames).
+    fn elected(&mut self, frame: i64, thread: i64, eligible: bool) -> bool {
         if let Some((id, seen)) = self.chosen {
             if thread == id {
                 self.chosen = Some((id, frame));
@@ -857,6 +864,9 @@ impl Driver {
                 "bench route: the game script thread stopped; electing another"
             );
             self.chosen = None;
+        }
+        if !eligible {
+            return false;
         }
         let (start, seen) = self.election.get_or_insert_with(|| (frame, Vec::new()));
         match seen.iter_mut().find(|s| s.0 == thread) {
@@ -1276,17 +1286,41 @@ fn int_result(n: Native) -> Step<i64> {
     Ok(i64::from(call(n, &[])?[0] as u32 as i32))
 }
 
+fn fast_frame_number() -> Option<u32> {
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let size = image_size(base)?;
+    if FRAME_NUMBER_RVA + 4 > size {
+        return None;
+    }
+    // SAFETY: `base + FRAME_NUMBER_RVA` lies inside the mapped 1.0.2.1 `.data` section.
+    Some(unsafe { ((base + FRAME_NUMBER_RVA) as *const u32).read_volatile() })
+}
+
 /// Once per game frame, in the elected script thread: one step of the route.
 ///
-/// This runs on every PLAYER_ENTITY call, before the same-frame early-out, so
-/// route runs include the two guarded frame/thread queries per call. Compare
-/// route runs with route runs, not with free roam.
+/// Short-circuits repeated `PLAYER_PED_ID` calls within the same game frame via
+/// the title's `.data` frame counter once a thread has stepped for that frame.
 fn tick() {
+    let fast_frame = fast_frame_number();
+    if let Some(ff) = fast_frame
+        && ff != 0
+        && ff == LAST_FAST_FRAME.load(Ordering::Relaxed)
+    {
+        return;
+    }
     let frame = match int_result(GET_FRAME_COUNT) {
         Ok(f) => f,
         Err(e) => return stop(&e),
     };
     if frame == LAST_FRAME.load(Ordering::Relaxed) {
+        if let Some(ff) = fast_frame
+            && ff != 0
+        {
+            LAST_FAST_FRAME.store(ff, Ordering::Relaxed);
+        }
         return;
     }
     let thread = match int_result(GET_ID_OF_THIS_THREAD) {
@@ -1298,7 +1332,18 @@ fn tick() {
     let Some(driver) = state.as_mut() else {
         return;
     };
-    let elected = driver.elected(frame, thread);
+    let eligible = if driver.chosen.is_some_and(|(id, _)| id == thread) {
+        true
+    } else if let Some(&ok) = driver.qualified.get(&thread) {
+        ok
+    } else if driver.chosen.is_some() || driver.qualified.len() >= 256 {
+        false
+    } else {
+        let ok = token_for(VEHICLE_TASK).is_ok();
+        driver.qualified.insert(thread, ok);
+        ok
+    };
+    let elected = driver.elected(frame, thread, eligible);
     if driver.thread_lost {
         driver.phase = Phase::Stopped;
         drop(state);
@@ -1311,6 +1356,11 @@ fn tick() {
         return;
     }
     LAST_FRAME.store(frame, Ordering::Relaxed);
+    if let Some(ff) = fast_frame
+        && ff != 0
+    {
+        LAST_FAST_FRAME.store(ff, Ordering::Relaxed);
+    }
     if let Err(e) = driver.step() {
         driver.phase = Phase::Stopped;
         drop(state);
@@ -1563,28 +1613,41 @@ mod tests {
     fn election_needs_sixty_frames_and_replaces_a_lost_thread() {
         let mut driver = Driver::new(Route::Downtown);
         for frame in 0..60 {
-            assert!(!driver.elected(frame, 7));
+            assert!(!driver.elected(frame, 7, true));
         }
-        assert!(driver.elected(60, 7));
-        assert!(driver.elected(61, 7));
-        assert!(!driver.elected(62, 8));
-        assert!(!driver.elected(151, 8));
+        assert!(driver.elected(60, 7, true));
+        assert!(driver.elected(61, 7, true));
+        assert!(!driver.elected(62, 8, true));
+        assert!(!driver.elected(151, 8, true));
         for frame in 152..=210 {
-            assert!(!driver.elected(frame, 8));
+            assert!(!driver.elected(frame, 8, true));
         }
-        assert!(driver.elected(211, 8));
+        assert!(driver.elected(211, 8, true));
+    }
+
+    #[test]
+    fn ineligible_threads_are_skipped_during_election() {
+        let mut driver = Driver::new(Route::Downtown);
+        for frame in 0..=60 {
+            assert!(!driver.elected(frame, 1, false));
+        }
+        assert!(driver.chosen.is_none());
+        for frame in 61..121 {
+            assert!(!driver.elected(frame, 2, true));
+        }
+        assert!(driver.elected(121, 2, true));
     }
 
     #[test]
     fn losing_the_thread_after_start_is_reported() {
         let mut driver = Driver::new(Route::Downtown);
         for frame in 0..60 {
-            assert!(!driver.elected(frame, 7));
+            assert!(!driver.elected(frame, 7, true));
         }
-        assert!(driver.elected(60, 7));
-        assert!(driver.elected(61, 7));
+        assert!(driver.elected(60, 7, true));
+        assert!(driver.elected(61, 7, true));
         driver.started = true;
-        assert!(!driver.elected(151, 8));
+        assert!(!driver.elected(151, 8, true));
         assert!(driver.thread_lost);
     }
 

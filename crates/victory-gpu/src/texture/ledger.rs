@@ -167,6 +167,7 @@ fn tell(event: Event) {
         std::thread::Builder::new()
             .name("texture ledger".into())
             .spawn(move || {
+                crate::cores::pin_background_worker("texture ledger");
                 crate::cores::set_background_priority(true);
                 work(heard);
             })

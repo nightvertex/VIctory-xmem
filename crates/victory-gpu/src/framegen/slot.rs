@@ -195,6 +195,26 @@ impl Slot {
         now.saturating_duration_since(landed) >= half
     }
 
+    /// Maximum wait until [`Self::idle_due`] could become true (`None` when
+    /// nothing is deferred). Lets `victory-submit` sleep cleanly instead of
+    /// polling every 1 ms while a direct-framegen real present is deferred.
+    pub(crate) fn idle_wait(&self, now: Instant, caught_up: bool) -> Option<Duration> {
+        let p = self.pending?;
+        let until_stale = STALE.saturating_sub(now.saturating_duration_since(p.since));
+        if until_stale.is_zero() {
+            return Some(Duration::ZERO);
+        }
+        if !caught_up {
+            // `framegen::landed` wakes `victory-submit` when the GPU catches
+            // up (`finished >= started`); cap fallback sleep at 16 ms.
+            return Some(until_stale.min(Duration::from_millis(16)));
+        }
+        let landed = self.landing(p.fg).unwrap_or(p.since);
+        let half = Duration::from_secs_f64(self.period_ms.unwrap_or(0.0) / 2e3);
+        let until_half = half.saturating_sub(now.saturating_duration_since(landed));
+        Some(until_half.min(until_stale))
+    }
+
     pub(crate) fn presented(&mut self, trigger: Trigger, now: Instant, after: u64, finished: u64) {
         let Some(p) = self.pending.take() else {
             return;
@@ -371,5 +391,24 @@ mod tests {
         slot.sent(900, 9000, at);
         slot.landed(900, at + ms(2000.0));
         assert!((slot.period_ms.unwrap() - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn idle_wait_returns_exact_deadline_or_bounded_sleep() {
+        let mut slot = Slot::new();
+        let t0 = Instant::now();
+        assert_eq!(slot.idle_wait(t0, true), None);
+        let at = settled(&mut slot, t0, 40.0, 6);
+        slot.sent(100, 1000, at);
+        // Not caught up: sleeps up to 16 ms instead of 1 ms.
+        assert_eq!(slot.idle_wait(at + ms(2.0), false), Some(Duration::from_millis(16)));
+        // Caught up after a normal 40 ms frame interval, half-period stays ~20 ms.
+        slot.landed(100, at + ms(40.0));
+        let wait = slot.idle_wait(at + ms(46.0), true).unwrap();
+        assert!(wait >= ms(13.5) && wait <= ms(14.5), "unexpected wait={wait:?}");
+        // Past half-period: immediate (zero wait).
+        assert_eq!(slot.idle_wait(at + ms(65.0), true), Some(Duration::ZERO));
+        // Past STALE even when not caught up: immediate.
+        assert_eq!(slot.idle_wait(at + ms(260.0), false), Some(Duration::ZERO));
     }
 }

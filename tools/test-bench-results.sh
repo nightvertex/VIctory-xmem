@@ -236,4 +236,21 @@ assert data["verdict"] == "Incomplete / Non-Comparable"
 PY
 pass "Case 5 & 6: Experimental drive, stopped route, and crash handling"
 
+# --- Case 7: BENCH_USE_CONF=1 with Intel XeSS enabled ---
+d7="$tmp/case7-xess"
+mkdir -p "$d7"
+cp "$d2/bench_stats.txt" "$d7/bench_stats.txt"
+
+env -i PATH="$PATH" BENCH_USE_CONF=1 CONSOLE=series-x VICTORY_OUTPUT=2560x1440 VICTORY_XESS=quality VICTORY_BENCH_MINUTES=6 \
+  "$script" "$d7" rt 0 "$fake_root" >/dev/null
+assert_contains "$d7/bench_results.txt" "Intel XeSS, Quality" "case7 xess portwatch"
+assert_contains "$d7/buildwatch_report.txt" "Upscaling:        XeSS Quality" "case7 xess buildwatch"
+python3 - "$d7/buildwatch_benchmark.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["specs"]["upscaling"] == "XeSS Quality"
+assert data["meta"]["valid"] is True
+PY
+pass "Case 7: BENCH_USE_CONF=1 with Intel XeSS Quality"
+
 echo "All tools/bench-results.sh tests passed."

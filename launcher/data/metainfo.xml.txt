@@ -50,7 +50,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-10">
+    <release version="@VERSION@" date="2026-12-11">
+      <description>
+        <p>Add optional Native Wayland, Wayland Primary Monitor, VRR present mode, and HDR guidance in Upscaling and Display; add Intel XeSS and hardware VRS settings; classify Phoenix integrated GPUs as RDNA 3; improve GPU fault and Gamescope exit diagnostics; and fix HWRT shader-log detection when ./run.sh shaders is run from the terminal.</p>
+      </description>
+    </release>
+    <release version="0.2.8" date="2026-12-11">
+      <description>
+        <p>Fix shader cache staleness getting stuck in a Translate Shaders loop after switching back from unstable to main: inspect coexisting multi-branch VSH2 shader sets across bucket modification times, read the victory shaders completion marker and log line, and serialize step stamp writes across queued preparation steps.</p>
+      </description>
+    </release>
+    <release version="0.2.7" date="2026-12-10">
       <description>
         <p>Switch Quality Preset automatically to Custom when any preset-controlled setting is edited, materializing the remaining preset values into run.conf so overrides (including turning off FSR 4) take effect cleanly without silent preset inheritance. Selecting a named preset now cleanly resets previous preset overrides, and preset-owned rows visibly display their active preset values.</p>
       </description>

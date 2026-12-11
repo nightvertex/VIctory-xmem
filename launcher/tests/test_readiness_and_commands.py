@@ -633,7 +633,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertFalse(fallback_rep.hwrt_enabled)
             self.assertEqual(fallback_rep.missing_prepare_steps, [])
 
-    def test_hdr_enabled_adds_broken_warning_without_adding_prepare_step(self) -> None:
+    def test_hdr_surface_warning_clears_with_wayland_or_gamescope_hdr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
@@ -641,24 +641,35 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             repo.mkdir()
             game.mkdir()
             (game / "game_scarlett_master.exe").write_bytes(b"game")
-            (repo / "run.conf.default").write_text("VICTORY_HDR=\n", encoding="utf-8")
+            (repo / "run.conf.default").write_text("VICTORY_HDR=\nVICTORY_WAYLAND=\n", encoding="utf-8")
             (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
 
+            # Without Native Wayland or Gamescope HDR, readiness advises enabling an HDR surface.
             doc = RunConfDocument.load(repo)
             rep = inspect_readiness(repo, doc)
             self.assertTrue(rep.hdr_enabled)
-            hdr_items = [item for item in rep.items if item.step_id == "disable_hdr"]
+            self.assertTrue(rep.hdr_missing_surface)
+            hdr_items = [item for item in rep.items if item.step_id == "enable_wayland_for_hdr"]
             self.assertEqual(len(hdr_items), 1)
             self.assertEqual(hdr_items[0].status, StepStatus.WARNING)
-            self.assertIn("broken", hdr_items[0].summary.lower())
-            self.assertNotIn("disable_hdr", rep.missing_prepare_steps)
+            self.assertNotIn("enable_wayland_for_hdr", rep.missing_prepare_steps)
 
-            # Gamescope HDR alone also surfaces the broken HDR warning.
-            (repo / "run.conf").write_text(f"GAME={game}\n", encoding="utf-8")
-            doc_off = RunConfDocument.load(repo)
-            rep_gs = inspect_readiness(repo, doc_off, gamescope_hdr=True)
+            # Enabling VICTORY_WAYLAND=1 clears the missing-surface warning.
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\nVICTORY_WAYLAND=1\n", encoding="utf-8")
+            doc_wl = RunConfDocument.load(repo)
+            rep_wl = inspect_readiness(repo, doc_wl)
+            self.assertTrue(rep_wl.hdr_enabled)
+            self.assertTrue(rep_wl.wayland_enabled)
+            self.assertFalse(rep_wl.hdr_missing_surface)
+            self.assertFalse(any(item.step_id == "enable_wayland_for_hdr" for item in rep_wl.items))
+
+            # Gamescope --hdr-enabled also satisfies the HDR surface requirement.
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
+            doc_gs = RunConfDocument.load(repo)
+            rep_gs = inspect_readiness(repo, doc_gs, gamescope_hdr=True)
             self.assertTrue(rep_gs.hdr_enabled)
-            self.assertTrue(any(item.step_id == "disable_hdr" for item in rep_gs.items))
+            self.assertFalse(rep_gs.hdr_missing_surface)
+            self.assertFalse(any(item.step_id == "enable_wayland_for_hdr" for item in rep_gs.items))
 
     def test_portal_game_dir_rejected_and_mesa_inst_stamp_avoids_mtime_false_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -708,6 +719,295 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             (mesa_inst / ".um-stamp").write_text(stamp + "\n", encoding="utf-8")
             rep_fresh = inspect_readiness(repo, doc_host, game_dir_valid=True)
             self.assertFalse(rep_fresh.mesa_stale)
+
+    def test_fast_start_early_warmed_readiness_summary(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "run.conf.default").write_text("VICTORY_HW_RT=0\n", encoding="utf-8")
+            (repo / "run.conf").write_text("GAME=/game\nVICTORY_HW_RT=0\n", encoding="utf-8")
+            (repo / "config").mkdir()
+            (repo / "config" / "early-pipelines.seed.txt").write_text(
+                "00000000000000000000000000000001\n00000000000000000000000000000002\n",
+                encoding="utf-8",
+            )
+            pipes = repo / "local" / "cache" / "pipelines"
+            active = pipes / "native-shadow-bounds-1-1234567890abcdef" / "00"
+            active.mkdir(parents=True)
+            for idx in (1, 2):
+                (active / f"0000000000000000000000000000000{idx}.pso").write_bytes(b"x" * 128)
+            # Simulate a full ~10 MiB+ known-pipelines catalog where only early subset is warmed.
+            known_bin = pipes / "known-pipelines.bin"
+            with known_bin.open("wb") as fh:
+                fh.truncate(12_000_000)
+
+            doc = RunConfDocument.load(repo)
+            with mock.patch(
+                "victory_launcher.core.readiness.detect_warm_rest_status",
+                return_value=(False, ""),
+            ):
+                rep = inspect_readiness(repo, doc, game_dir_valid=True)
+            warm_item = next(item for item in rep.items if item.step_id == "warm")
+            self.assertEqual(warm_item.status, StepStatus.OK)
+            self.assertIn("Ready (fast start)", warm_item.summary)
+
+            with mock.patch(
+                "victory_launcher.core.readiness.detect_warm_rest_status",
+                return_value=(True, " (12,000/93,000)"),
+            ):
+                rep_bg = inspect_readiness(repo, doc, game_dir_valid=True)
+            warm_bg = next(item for item in rep_bg.items if item.step_id == "warm")
+            self.assertEqual(warm_bg.status, StepStatus.OK)
+            self.assertIn("background tail warming active (12,000/93,000)", warm_bg.summary)
+
+    def test_xess_readiness_command_and_stale_pin(self) -> None:
+        from victory_launcher.core.version_control import detect_changed_setup_steps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            good_bytes = b"fake-libxess-v3.0.2"
+            good_hash = hashlib.sha256(good_bytes).hexdigest()
+            (repo / "setup.sh").write_text(
+                f"XESS=(https://example.invalid/libxess.dll {good_hash})\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf.default").write_text(
+                "VICTORY_FSR=\nVICTORY_XESS=\nVICTORY_XESS_HOST=\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf").write_text("GAME=/game\n", encoding="utf-8")
+
+            cmd = setup_script_command(repo, ["xess"])
+            self.assertEqual(cmd.argv, ("bash", str(repo / "setup.sh"), "xess"))
+            self.assertEqual(
+                detect_changed_setup_steps([], setup_sh_diff="+XESS=(url newhash)\n"),
+                ["xess"],
+            )
+
+            # Optional when neither requested nor installed.
+            doc_off = RunConfDocument.load(repo)
+            rep_off = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            xess_off = next(item for item in rep_off.items if item.step_id == "xess")
+            self.assertEqual(xess_off.status, StepStatus.OPTIONAL)
+            self.assertNotIn("xess", rep_off.missing_prepare_steps)
+
+            # Needs action when requested via VICTORY_XESS and DLL is missing.
+            (repo / "run.conf").write_text("GAME=/game\nVICTORY_XESS=quality\n", encoding="utf-8")
+            doc_on = RunConfDocument.load(repo)
+            rep_missing = inspect_readiness(repo, doc_on, game_dir_valid=True)
+            xess_missing = next(item for item in rep_missing.items if item.step_id == "xess")
+            self.assertEqual(xess_missing.status, StepStatus.NEEDS_ACTION)
+            self.assertIn("xess", rep_missing.missing_prepare_steps)
+
+            # Matching DLL marks OK and clears missing_prepare_steps.
+            dll_path = repo / "deps" / "xess" / "libxess.dll"
+            dll_path.parent.mkdir(parents=True)
+            dll_path.write_bytes(good_bytes)
+            rep_ok = inspect_readiness(repo, doc_on, game_dir_valid=True)
+            xess_ok = next(item for item in rep_ok.items if item.step_id == "xess")
+            self.assertEqual(xess_ok.status, StepStatus.OK)
+            self.assertNotIn("xess", rep_ok.missing_prepare_steps)
+
+            # Hash mismatch flags stale even when not explicitly requested.
+            dll_path.write_bytes(b"outdated-libxess")
+            rep_stale = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            xess_stale = next(item for item in rep_stale.items if item.step_id == "xess")
+            self.assertEqual(xess_stale.status, StepStatus.NEEDS_ACTION)
+            self.assertTrue(rep_stale.xess_stale)
+            self.assertIn("xess", rep_stale.missing_prepare_steps)
+
+    def test_returning_from_unstable_to_main_does_not_loop_shaders_stale(self) -> None:
+        """Regression test: returning to main after unstable leaves newer unstable VSH2 files in
+        local/cache/shaders/. Running `./run.sh shaders` on main hits the older main VSH2 files
+        without rewriting their mtimes; readiness must still see main's set and clear staleness.
+        """
+        from victory_launcher.core.cache_status import detect_hwrt_shader_log_mtime
+        from victory_launcher.core.readiness import (
+            inspect_shader_cache_sources,
+            read_translated_shader_sets,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            game = root / "game"
+            repo.mkdir()
+            game.mkdir()
+            (game / "game_scarlett_master.exe").write_bytes(b"MZ")
+            (repo / "run.conf.default").write_text("VICTORY_HW_RT=1\n", encoding="utf-8")
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HW_RT=1\n", encoding="utf-8")
+            (repo / "setup.sh").write_text(
+                "MESA=(https://example.invalid/mesa.git mesa-26.3.1)\n"
+                "RADV_BUILD_ID=(aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1111111111111111)\n"
+                "VKD3D=(https://example.invalid/vkd3d deadbeef)\n",
+                encoding="utf-8",
+            )
+            (repo / "patches").mkdir()
+            (repo / "patches" / "mesa.patch").write_text("m\n", encoding="utf-8")
+            (repo / "patches" / "vkd3d.patch").write_text("v\n", encoding="utf-8")
+            (repo / "deps" / "msvc" / "VC").mkdir(parents=True)
+            (repo / "deps" / "dxc").mkdir(parents=True)
+            (repo / "deps" / "dxc" / "dxil.dll").write_bytes(b"dxc")
+            (repo / "deps" / "dxgi.dll").write_bytes(b"dxgi")
+            (repo / "deps" / "d3dcompiler_47.dll").write_bytes(b"d3dcomp")
+            (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d").mkdir(parents=True)
+            (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d" / "radeon_icd.x86_64.json").write_text("{}", encoding="utf-8")
+            sys32 = repo / "local" / "prefix" / "drive_c" / "windows" / "system32"
+            sys32.mkdir(parents=True)
+            (sys32 / "d3d12.dll").write_bytes(b"vkd3d")
+            (sys32 / "dxgi.dll").write_bytes(b"dxgi")
+            (sys32 / "d3dcompiler_47.dll").write_bytes(b"d3dcomp")
+            rel_dir = repo / "target" / "x86_64-pc-windows-msvc" / "release"
+            rel_dir.mkdir(parents=True)
+            (rel_dir / "victory.exe").write_bytes(b"MZ")
+            (rel_dir / "victory.source").write_text("0123456789abcdef\n", encoding="utf-8")
+
+            src = repo / "crates" / "victory-shader" / "src"
+            (src / "emit").mkdir(parents=True)
+            (repo / "crates" / "victory-gpu" / "src" / "pipeline").mkdir(parents=True)
+            (src / "lib.rs").write_text("pub const TRANSLATOR_VERSION: u32 = 20;\n", encoding="utf-8")
+            (src / "emit" / "shader.rs").write_text("pub const RECORDS_REVISION: u32 = 10;\n", encoding="utf-8")
+            (repo / "crates" / "victory-gpu" / "src" / "pipeline" / "known.rs").write_text(
+                'pub const SHADOW_REVISION: &str = "shadow-bounds-1";\nconst DESCRIPTOR_ABI: u32 = 1;\n',
+                encoding="utf-8",
+            )
+
+            def _set_branch(fork_rev: int, body: str) -> str:
+                (src / "fork.rs").write_text(
+                    f"pub const FORK_TRANSLATOR_REVISION: u32 = {fork_rev};\n",
+                    encoding="utf-8",
+                )
+                (src / "emit" / "opt.rs").write_text(body, encoding="utf-8")
+                return compute_shader_source_hash(repo)
+
+            def _write_vsh2_batch(prefix: str, source_hash: str, count: int, mtime: float) -> None:
+                payload = b"VSH2" + struct.pack("<I", 32) + source_hash.encode("ascii") + b"\x00" * 16
+                for bucket in ("00", "01", "02", "03"):
+                    shard = repo / "local" / "cache" / "shaders" / bucket
+                    shard.mkdir(parents=True, exist_ok=True)
+                    for i in range(count):
+                        p = shard / f"{prefix}_{i:04d}"
+                        p.write_bytes(payload)
+                        os.utime(p, (mtime, mtime))
+
+            # 1. User plays on main (fork 15) and translates main's shaders at T1.
+            h_main = _set_branch(15, "pub fn opt() -> u32 { 15 }\n")
+            _write_vsh2_batch("main", h_main, 20, 1_700_000_100.0)
+            pso_main = repo / "local" / "cache" / "pipelines" / "native-shadow-bounds-1-aaaaaaaaaaaaaaaa" / "00"
+            pso_main.mkdir(parents=True)
+            (pso_main / "p.pso").write_bytes(b"m" * 64)
+            doc = RunConfDocument.load(repo)
+            record_completed_step_stamp(repo, "shaders", doc=doc)
+            record_completed_step_stamp(repo, "warm", doc=doc)
+            rep_main_init = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_main_init.shaders_stale)
+            self.assertFalse(rep_main_init.warm_stale)
+
+            # 2. User switches to unstable (fork 20) and translates newer unstable shaders at T2 > T1.
+            snapshot_stamps_before_checkout(repo, rep_main_init, doc=doc, now=1_700_000_200.0)
+            h_unstable = _set_branch(20, "pub fn opt() -> u32 { 20 }\n")
+            self.assertNotEqual(h_main, h_unstable)
+            # Before running unstable shaders, unstable is stale (only h_main exists on disk).
+            rep_unstable_before = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(rep_unstable_before.shaders_stale)
+            # Write 20 newer unstable files per bucket (more than old top-8 window!).
+            _write_vsh2_batch("unstable", h_unstable, 20, 1_700_000_300.0)
+            pso_unstable = repo / "local" / "cache" / "pipelines" / "native-shadow-bounds-1-bbbbbbbbbbbbbbbb" / "00"
+            pso_unstable.mkdir(parents=True)
+            (pso_unstable / "p.pso").write_bytes(b"u" * 64)
+            record_completed_step_stamp(repo, "shaders", doc=doc)
+            record_completed_step_stamp(repo, "warm", doc=doc)
+            rep_unstable_ok = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_unstable_ok.shaders_stale)
+
+            # 3. User switches back to main! Unstable files are still strictly newer on disk.
+            snapshot_stamps_before_checkout(repo, rep_unstable_ok, doc=doc, now=1_700_000_400.0)
+            self.assertEqual(_set_branch(15, "pub fn opt() -> u32 { 15 }\n"), h_main)
+            newest, observed = inspect_shader_cache_sources(repo, target_source=h_main)
+            self.assertEqual(newest, h_unstable)
+            self.assertIn(h_main, observed)
+            self.assertIn(h_unstable, observed)
+
+            # Even without re-running shaders, main's known set is still intact on disk.
+            rep_back_main = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_back_main.shaders_stale)
+            self.assertNotIn("shaders", rep_back_main.missing_prepare_steps)
+
+            # 4. Also test when main had NO prior stamp (e.g. old launcher / cleared stamps):
+            #    running `./run.sh shaders` on main hits T1 files without touching their mtimes,
+            #    records main's stamp, and MUST clear shaders_stale permanently.
+            save_cache_stamps(repo, LauncherCacheStamps(checkout_changed_at=1_700_000_400.0))
+            rep_unstamped = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(rep_unstamped.shaders_stale)  # HWRT not yet verified for main
+            record_completed_step_stamp(repo, "shaders", doc=doc)
+            rep_after_shaders = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_after_shaders.shaders_stale)
+            self.assertNotIn("shaders", rep_after_shaders.missing_prepare_steps)
+
+            # 5. Test `.translated-sets` marker written by `victory shaders` + new log line.
+            save_cache_stamps(repo, LauncherCacheStamps(checkout_changed_at=1_700_000_400.0))
+            marker = repo / "local" / "cache" / "shaders" / ".translated-sets"
+            marker.write_text(
+                f"v1 {h_unstable} hwrt 20 20 10 26100 1700000300\n"
+                f"v1 {h_main} hwrt 20 15 10 26062 1700000500\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(read_translated_shader_sets(repo)[(h_main, "hwrt")], 26062)
+            rep_marker = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_marker.shaders_stale)
+
+            # Dotfile `.translated-sets` does not count as a VSH2 file, and if main's VSH2 files
+            # are genuinely deleted/pruned, staleness MUST be flagged again even if the marker remains.
+            for bucket in ("00", "01", "02", "03"):
+                for p in (repo / "local" / "cache" / "shaders" / bucket).glob("main_*"):
+                    p.unlink()
+            rep_pruned = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(rep_pruned.shaders_stale)
+
+            # 6. Verify `detect_hwrt_shader_log_mtime` matches the new `victory shaders` translator line.
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            slog = run_dir / "shaders-20261211-160000.log"
+            slog.write_text(
+                f"26062 shaders in the cache, 0 do not translate, 2 s\n"
+                f"translator   source={h_main} version=20 fork=15 hw_rt=hwrt\n",
+                encoding="utf-8",
+            )
+            self.assertGreater(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_main, hwrt_mode="hwrt"),
+                0.0,
+            )
+            self.assertEqual(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
+
+            # 7. Verify legacy `victory shaders` logs (before `.translated-sets` / translator summary)
+            # are still recognized via the host HWRT line, while a mismatched translator summary is NOT
+            # overridden by that legacy line.
+            slog.write_text(
+                "2026-12-11T16:51:45.715275Z  INFO victory_gpu::host: the ray-tracing node test by the card's own instruction on=true\n"
+                f"translator   source={h_main} version=20 fork=15 hw_rt=hwrt\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
+            slog.write_text(
+                "\x1b[2m2026-12-11T16:51:45.715275Z\x1b[0m \x1b[32m INFO\x1b[0m "
+                "\x1b[2mvictory_gpu::host\x1b[0m\x1b[2m:\x1b[0m the ray-tracing node test by the card's "
+                "own instruction \x1b[3mon\x1b[0m\x1b[2m=\x1b[0mtrue\n"
+                "25694 shaders in the cache, 195 do not translate, 122 s\n",
+                encoding="utf-8",
+            )
+            self.assertGreater(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
 
 
 if __name__ == "__main__":

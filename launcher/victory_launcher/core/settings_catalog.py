@@ -30,7 +30,7 @@ GROUP_ORDER: tuple[str, ...] = (
 
 GROUP_DESCRIPTIONS: dict[str, str] = {
     "Essential": "The core settings most players adjust first: resolution, quality preset, frame pacing, and ray tracing.",
-    "Upscaling & Display": "FSR 4 upscaling, frame generation, HDR output, and fullscreen display options.",
+    "Upscaling & Display": "FSR 4 upscaling, frame generation, HDR10 output, native Wayland, VRR present mode, and fullscreen display options.",
     "Graphics & Detail": "Draw distance, shadows, foliage, and volumetric lighting controls to tune FPS vs. visual detail.",
     "Visual Fixes": "Optional shader and lighting workarounds for specific visual glitches (some trigger a shader re-warm).",
     "Performance & Memory": "CPU thread scheduling, VRAM/RAM management, texture streaming, and pipeline preparation tuning.",
@@ -292,6 +292,37 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Route game's upscaler to FSR 4"},
     ),
+    "VICTORY_XESS": SettingMeta(
+        key="VICTORY_XESS",
+        title="Intel XeSS Upscaling",
+        group="Upscaling & Display",
+        summary=(
+            "Renders the 3D scene at a scaled resolution and upscales it with Intel XeSS Super Resolution "
+            "(DP4a kernels on AMD RDNA 2/3/4, Intel Arc, and NVIDIA). Requires './setup.sh xess' once; "
+            "overrides FSR 4 when enabled."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "aa": "Native AA — Full resolution anti-aliasing (1.0×)",
+            "ultra-quality": "Ultra Quality — Highest detail upscaling (1.3×)",
+            "quality": "Quality — Sharp image with solid FPS boost (1.5×)",
+            "balanced": "Balanced — Good balance of sharpness and FPS (1.7×)",
+            "performance": "Performance — Higher FPS, softer fine detail (2.0×)",
+        },
+        impacts=("FPS: High", "Requires ./setup.sh xess"),
+    ),
+    "VICTORY_XESS_HOST": SettingMeta(
+        key="VICTORY_XESS_HOST",
+        title="Use Intel XeSS for Built-in Upscaler",
+        group="Upscaling & Display",
+        summary=(
+            "Replaces the game's built-in console upscaler with Intel XeSS at the game's own internal sizes "
+            "(works on Series S 720p -> 1080p too; requires './setup.sh xess')."
+        ),
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Route game's upscaler to XeSS"},
+        impacts=("Requires ./setup.sh xess",),
+    ),
     "VICTORY_RENDER_SCALE": SettingMeta(
         key="VICTORY_RENDER_SCALE",
         title="Built-in Render Scale (Native Resolution)",
@@ -299,16 +330,16 @@ _CURATED: dict[str, SettingMeta] = {
         summary=(
             "Sets the internal render scale for the game's built-in console upscaler on Series X when "
             "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p, "
-            "2560×1440 for 4K); 1.0 renders true native at 1440p and below. At 4K (3840×2160), "
-            "scales above 0.67 exceed the title's 2,199 MiB render-target heap and fall back to 2/3."
+            "2560×1440 for 4K); 1.0 renders true native. At 4K (3840×2160), scales above 0.67 "
+            "automatically expand Pool 2 and transient page budgets (recommended: 16 GiB+ VRAM)."
         ),
         default_label="Default (2/3 — Console built-in upscaler)",
         choice_labels={
             "0.5": "0.50 (50%) — Half resolution",
-            "0.67": "0.67 (67%) — Default console 2/3 scale (max at 4K)",
-            "0.75": "0.75 (75%) — Higher internal resolution (1440p and below)",
-            "0.85": "0.85 (85%) — Near-native resolution (1440p and below)",
-            "1.0": "1.00 (100%) — True native resolution (1440p and below)",
+            "0.67": "0.67 (67%) — Default console 2/3 scale",
+            "0.75": "0.75 (75%) — Higher internal resolution (auto-expands pools at 4K)",
+            "0.85": "0.85 (85%) — Near-native resolution (auto-expands pools at 4K)",
+            "1.0": "1.00 (100%) — True native resolution (16 GiB+ VRAM recommended at 4K)",
         },
         impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),
@@ -384,24 +415,23 @@ _CURATED: dict[str, SettingMeta] = {
         title="HDR10 Output",
         group="Upscaling & Display",
         summary=(
-            "Warning: HDR is currently broken — it does not work and prevents the game from booting. "
-            "Leave this Off (SDR)."
+            "Enables HDR10 (ST.2084 PQ, BT.2020) presentation including 4K SDR HUD compositing at 203-nit "
+            "reference white. Requires an HDR-enabled display with Native Wayland (VICTORY_WAYLAND=1) or "
+            "Gamescope (--hdr-enabled); without an HDR surface it falls back to SDR."
         ),
         default_label="Default (Off — SDR)",
         choice_labels={
             "0": "Off — Standard SDR",
-            "1": "On (Broken) — HDR10 (game will not boot)",
+            "1": "On — HDR10 (Wayland HDR or Gamescope HDR)",
         },
-        impacts=("Currently broken",),
-        warning="Broken: does not work and prevents the game from booting.",
+        impacts=("Requires HDR display",),
     ),
     "VICTORY_HDR_NITS": SettingMeta(
         key="VICTORY_HDR_NITS",
         title="HDR Peak Brightness",
         group="Upscaling & Display",
         summary=(
-            "Peak brightness (in nits) reported to the game's HDR tone mapper. "
-            "Note: HDR output is currently broken and prevents the game from booting."
+            "Peak brightness (in nits) reported to the game's HDR tone mapper when HDR10 Output is enabled."
         ),
         default_label="Default (1000 nits)",
         choice_labels={
@@ -412,6 +442,62 @@ _CURATED: dict[str, SettingMeta] = {
             "1500": "1500 nits (High-brightness HDR)",
             "2000": "2000 nits (Peak HDR)",
         },
+    ),
+    "VICTORY_WAYLAND": SettingMeta(
+        key="VICTORY_WAYLAND",
+        title="Native Wayland Driver",
+        group="Upscaling & Display",
+        summary=(
+            "Uses Wine's native Wayland driver (winewayland.drv) instead of XWayland for direct Wayland VRR "
+            "and desktop HDR10 without Gamescope. Requires a Wayland session and Proton with Wayland support "
+            "(e.g. GE-Proton). Skipped automatically inside Gamescope unless --expose-wayland is active."
+        ),
+        default_label="Default (Off — X11 / XWayland)",
+        choice_labels={
+            "0": "Off — Standard X11 / XWayland",
+            "1": "On — Native Wayland (VRR & HDR)",
+        },
+        impacts=("Direct VRR & HDR",),
+    ),
+    "VICTORY_WAYLAND_MONITOR": SettingMeta(
+        key="VICTORY_WAYLAND_MONITOR",
+        title="Wayland Primary Monitor",
+        group="Upscaling & Display",
+        summary=(
+            "Optional display connector pinned as the primary monitor when Native Wayland is enabled "
+            "(e.g. DP-1 or HDMI-1). Leave at Default / Auto for automatic selection."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Compositor / driver default",
+            "DP-1": "DP-1 — DisplayPort 1",
+            "DP-2": "DP-2 — DisplayPort 2",
+            "DP-3": "DP-3 — DisplayPort 3",
+            "HDMI-1": "HDMI-1 — GNOME / Wayland HDMI 1",
+            "HDMI-A-1": "HDMI-A-1 — DRM / wlroots HDMI 1",
+            "HDMI-2": "HDMI-2 — HDMI 2",
+            "eDP-1": "eDP-1 — Built-in laptop display",
+        },
+    ),
+    "VICTORY_PRESENT_MODE": SettingMeta(
+        key="VICTORY_PRESENT_MODE",
+        title="VRR & Swapchain Present Mode",
+        group="Upscaling & Display",
+        summary=(
+            "Controls vkd3d-proton's Vulkan swapchain present mode. Auto / Mailbox is recommended for VRR "
+            "(avoids compositor present-wait stalls); FIFO enforces strict 1:1 VSync capped at refresh rate; "
+            "Immediate allows tearing where supported."
+        ),
+        default_label="Default (Auto — MAILBOX for VRR)",
+        choice_labels={
+            "auto": "Auto — Driver default (MAILBOX for VRR)",
+            "mailbox": "Mailbox — Low latency, tear-free, VRR friendly",
+            "fifo": "FIFO — Strict VSync / refresh-rate cap",
+            "immediate": "Immediate — Lowest latency, allows tearing",
+            "fifo_relaxed": "FIFO Relaxed — VSync, tears below refresh",
+            "fifo_latest_ready": "FIFO Latest Ready — Latest frame at scanout",
+        },
+        impacts=("VRR / frame pacing",),
     ),
     # --- Graphics & Detail ---
     "VICTORY_LOD_SCALE": SettingMeta(
@@ -568,25 +654,65 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_TREE_QUALITY",
         title="Tree Detail Quality",
         group="Graphics & Detail",
-        summary="Controls tree geometry detail levels across distances.",
-        default_label="Default (Game default)",
-        choice_labels={"0": "Low (0)", "1": "Medium (1)", "2": "High (2)", "3": "Ultra (3)"},
+        summary=(
+            "Controls tree LOD quality and 3D-to-impostor switch distance. "
+            "Defaults to Ultra (3) on Series X to cut roadside tree popping; Series S stays stock."
+        ),
+        default_label="Default (Ultra on Series X)",
+        choice_labels={
+            "0": "Low (0)",
+            "1": "Medium (1)",
+            "2": "High (2)",
+            "3": "Ultra (3)",
+            "title": "Stock (title default)",
+        },
+    ),
+    "VICTORY_TREE_DIST_SCALE": SettingMeta(
+        key="VICTORY_TREE_DIST_SCALE",
+        title="Tree 3D Distance Scale",
+        group="Graphics & Detail",
+        summary=(
+            "Direct multiplier for the tree 3D mesh to octahedral impostor switch distance (0.25–4.0). "
+            "Higher values keep full 3D trees farther away before switching to impostors."
+        ),
+        default_label="Default (Auto — from quality)",
+        choice_labels={
+            "0.5": "0.5× — Very close",
+            "1.0": "1.0× — Stock Medium",
+            "1.5": "1.5× — High",
+            "2.0": "2.0× — Ultra",
+            "2.5": "2.5× — Extended",
+            "3.0": "3.0× — Far",
+            "4.0": "4.0× — Maximum",
+        },
     ),
     "VICTORY_TREE_TESS": SettingMeta(
         key="VICTORY_TREE_TESS",
         title="Tree Tessellation",
         group="Graphics & Detail",
-        summary="Turn off curved tessellation on tree trunks and branches for extra geometry speed.",
-        default_label="Default (On)",
-        choice_labels={"0": "Off — No tree tessellation"},
+        summary="Controls curved tessellation on tree trunks and branches. Stock Series X ships with this off.",
+        default_label="Default (Game default — Off)",
+        choice_labels={
+            "0": "Off (0) — No tree tessellation",
+            "1": "On (1) — Enable tessellation",
+        },
     ),
     "VICTORY_FOLIAGE_TIER": SettingMeta(
         key="VICTORY_FOLIAGE_TIER",
-        title="Foliage Draw Distance",
+        title="Foliage & Impostor Tier",
         group="Graphics & Detail",
-        summary="Lower the foliage distance tier to draw less distant grass and bushes.",
-        default_label="Default (Game default)",
-        choice_labels={"0": "Low — Shorter foliage range"},
+        summary=(
+            "Controls foliage draw distance and octahedral tree impostor sharpness. "
+            "Defaults to Ultra (3) on Series X to unlock the sharpest impostor mip tier; Series S stays stock."
+        ),
+        default_label="Default (Ultra on Series X)",
+        choice_labels={
+            "0": "Low (0)",
+            "1": "Medium (1)",
+            "2": "High (2)",
+            "3": "Ultra (3)",
+            "title": "Stock (title default)",
+        },
     ),
     "VICTORY_TESS_LOW": SettingMeta(
         key="VICTORY_TESS_LOW",
@@ -674,9 +800,17 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_WEATHER",
         title="Weather",
         group="Visual Fixes",
-        summary="Varied enables the full dynamic weather cycle instead of story and season restrictions. Requires restart; ignored during benchmark runs and routes.",
+        summary=(
+            "Game leaves the title untouched. Fix repairs the title's 3 weather schedule bugs in place while "
+            "preserving seasons and story (recommended). Varied overrides the schedule to cycle every weather "
+            "type on the game clock. Requires restart; ignored during benchmark runs and routes."
+        ),
         default_label="Game (stock)",
-        choice_labels={"game": "Game", "varied": "Varied"},
+        choice_labels={
+            "game": "Game (stock)",
+            "fix": "Schedule Fix (seasons & story intact)",
+            "varied": "Varied (all weather types)",
+        },
         impacts=("Restart required",),
     ),
     "VICTORY_KILL_CONTINUE": SettingMeta(
@@ -692,7 +826,44 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_VRS": SettingMeta(
+        key="VICTORY_VRS",
+        title="Hardware Variable Rate Shading",
+        group="Performance & Memory",
+        summary=(
+            "Opt-in hardware Variable Rate Shading (D3D12 Tier 1/2 RSSetShadingRate) for fragment-bound GPUs. "
+            "UI, MSAA, quad-mask, screen passes, and unsafe pixel shaders always remain at 1×1."
+        ),
+        default_label="Default (Off — 1×1)",
+        choice_labels={
+            "off": "Off — 1×1 shading (default)",
+            "native": "Native — Honor title VRS calls only",
+            "opaque_1x2": "Opaque 1×2 — Safe opaque draws at 1×2",
+            "opaque_2x1": "Opaque 2×1 — Safe opaque draws at 2×1",
+            "blended": "Blended 2×2 — Safe blended draws at 2×2",
+            "opaque_1x2_blended_1x2": "Opaque 1×2 + Blend 1×2 — Both at 1×2",
+            "opaque_1x2_blended_2x2": "Opaque 1×2 + Blend 2×2 — Opaque 1×2, blended 2×2",
+            "force_opaque_2x2": "Opaque 2×2 — Safe opaque draws at 2×2",
+            "force_opaque_2x2_blended_2x2": "Opaque 2×2 + Blend 2×2 — Both at 2×2",
+        },
+        impacts=("FPS: Higher when pixel-bound",),
+    ),
     # --- Performance & Memory ---
+    "VICTORY_DETILE_AVX2": SettingMeta(
+        key="VICTORY_DETILE_AVX2",
+        title="AVX2 BCn Texture Detiling",
+        group="Performance & Memory",
+        summary=(
+            "Uses the opt-in zero-allocation AVX2 64 KiB BCn texture detiler instead of the legacy detile path. "
+            "Off by default to avoid regressions on high-end HWRT rigs; useful on low-power or CPU-limited systems."
+        ),
+        default_label="Default (Off — Legacy detile)",
+        choice_labels={
+            "0": "Off — Legacy texture detiler (default)",
+            "1": "On — Zero-alloc AVX2 64 KiB BCn detiler",
+        },
+        impacts=("CPU texture streaming",),
+    ),
     "VICTORY_CROSS_QUEUE_JOIN": SettingMeta(
         key="VICTORY_CROSS_QUEUE_JOIN",
         title="Cross-Queue Submission Joining",
@@ -874,6 +1045,17 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Auto: half of CPU threads, max 16)",
         choice_labels={},
         kind="text",
+    ),
+    "VICTORY_LIST_JOBS": SettingMeta(
+        key="VICTORY_LIST_JOBS",
+        title="Command-List Workers",
+        group="Performance & Memory",
+        summary=(
+            "Threads that prepare graphics commands during play. Automatic uses up to 10. "
+            "Once pipelines are ready, try fewer workers if the game still stutters. "
+            "Applies on the next launch."
+        ),
+        default_label="Default (Auto)",
     ),
     "VICTORY_RECORD_PLACES": SettingMeta(
         key="VICTORY_RECORD_PLACES",
@@ -1177,10 +1359,19 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_HW_RT_DEMOTE",
         title="Hardware RT: Compact Idle Structures",
         group="Advanced & Experimental",
-        summary="On by default with Hardware Ray Tracing: rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
-        default_label="Default (On — Compact idle)",
-        choice_labels={"0": "Off — Keep updatable BLAS uncompacted", "1": "On — Compact idle BLAS (default)"},
-        impacts=("VRAM: Lower with HWRT",),
+        summary="Auto by default with Hardware Ray Tracing: compacts idle updatable BLAS when VRAM is tight (8–12 GB GPUs) and skips redundant rebuilds on 16–24 GB GPUs.",
+        default_label="Default (Auto — VRAM-aware)",
+        choice_labels={"auto": "Auto — VRAM-aware (default)", "0": "Off — Keep updatable BLAS uncompacted", "1": "On — Always compact idle BLAS"},
+        impacts=("VRAM: Lower on 8–12 GB",),
+    ),
+    "VICTORY_HW_RT_COMPACT": SettingMeta(
+        key="VICTORY_HW_RT_COMPACT",
+        title="Hardware RT: BLAS Compaction",
+        group="Advanced & Experimental",
+        summary="Controls DXR BLAS compaction: Auto compacts only when VRAM headroom is tight, saving GPU build/copy time on 16–24 GB cards.",
+        default_label="Default (Auto — VRAM-aware)",
+        choice_labels={"auto": "Auto — VRAM-aware (default)", "1": "On — Always compact BLAS", "0": "Off — Never compact BLAS"},
+        impacts=("FPS: Higher on 16–24 GB",),
     ),
     "VICTORY_HW_RT_PACK": SettingMeta(
         key="VICTORY_HW_RT_PACK",
@@ -1222,9 +1413,10 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_HW_RT_LEAN_BUILDER",
         title="Hardware RT: Lean Title Builder",
         group="Advanced & Experimental",
-        summary="Experimental: skips title-side GPU BVH builds when lifted HWRT shaders trace host structures instead.",
-        default_label="Default (Off)",
-        choice_labels={"0": "Off — Keep title builder", "1": "On — Experimental lean builder"},
+        summary="On by default with Hardware Ray Tracing: skips redundant title-side GPU BVH builds when lifted HWRT shaders trace host DXR structures instead.",
+        default_label="Default (On — Skip title builder)",
+        choice_labels={"0": "Off — Keep title builder", "1": "On — Skip title builder (default)"},
+        impacts=("FPS: Higher with HWRT",),
     ),
     "VICTORY_HW_RT_LIFT": SettingMeta(
         key="VICTORY_HW_RT_LIFT",

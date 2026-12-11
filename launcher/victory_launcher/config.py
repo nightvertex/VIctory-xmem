@@ -9,7 +9,7 @@ APP_ID = "io.github.tim_van_oudheusden.Xmemlauncher"
 LEGACY_APP_ID = "io.github.tim_van_oudheusden.VictoryLauncher"
 APP_NAME = "Xmemlauncher"
 PREFIX = "/io/github/tim_van_oudheusden/Xmemlauncher"
-VERSION = "0.2.7"
+VERSION = "0.2.9"
 
 # Installed layout puts package under <prefix>/share/xmemlauncher/
 _HERE = Path(__file__).resolve().parent

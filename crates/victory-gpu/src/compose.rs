@@ -25,24 +25,135 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return (c <= 0.04045) ? lo : hi;
+}
+
+float3 bt709_to_bt2020(float3 c) {
+    return float3(
+        0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
+        0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,
+        0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b
+    );
+}
+
+float3 pq_to_nits(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+
+float3 nits_to_pq(float3 nits) {
+    float3 y = pow(saturate(nits / 10000.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+// ITU-R BT.2408 reference diffuse white for SDR UI composited onto HDR10.
+static const float SDR_UI_NITS = 203.0;
+
+float3 premul_srgb_ui_to_linear709(float4 o) {
+    float a = saturate(o.a);
+    float3 cov = (a > 1e-4) ? saturate(min(o.rgb, a) / a) : float3(0.0, 0.0, 0.0);
+    float3 add_ = max(o.rgb - a, 0.0);
+    return srgb_to_linear(cov) * a + srgb_to_linear(add_);
+}
+
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(max(o.rgb + s.rgb * (1 - saturate(o.a)), 0), 1);
 }
+
+// SDR premultiplied UI plane (sRGB / BT.709) composited over an HDR10 PQ BT.2020 scene.
+[RootSignature(RS)]
+float4 ps_hdr10_sdr_ui(V v) : SV_Target {
+    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float a = saturate(o.a);
+    if (a <= 1e-4 && max(o.r, max(o.g, o.b)) <= 1e-4) {
+        return float4(s.rgb, 1.0);
+    }
+    float3 scene_nits = pq_to_nits(s.rgb);
+    float3 ui_nits = bt709_to_bt2020(premul_srgb_ui_to_linear709(o)) * SDR_UI_NITS;
+    float3 out_nits = max(ui_nits + scene_nits * (1.0 - a), 0.0);
+    return float4(nits_to_pq(out_nits), 1.0);
+}
+
+// HDR10 PQ UI plane (already PQ BT.2020) composited over an HDR10 PQ BT.2020 scene.
+[RootSignature(RS)]
+float4 ps_hdr10_hdr_ui(V v) : SV_Target {
+    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float a = saturate(o.a);
+    if (a <= 1e-4 && max(o.r, max(o.g, o.b)) <= 1e-4) {
+        return float4(s.rgb, 1.0);
+    }
+    float3 scene_nits = pq_to_nits(s.rgb);
+    float3 ui_nits = pq_to_nits(o.rgb);
+    float3 out_nits = max(ui_nits + scene_nits * (1.0 - a), 0.0);
+    return float4(nits_to_pq(out_nits), 1.0);
+}
+
+// SDR premultiplied UI plane (sRGB / BT.709) composited over a linear scRGB scene (1.0 = 80 nits).
+[RootSignature(RS)]
+float4 ps_scrgb_sdr_ui(V v) : SV_Target {
+    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float a = saturate(o.a);
+    if (a <= 1e-4 && max(o.r, max(o.g, o.b)) <= 1e-4) {
+        return float4(s.rgb, 1.0);
+    }
+    float3 ui_scrgb = premul_srgb_ui_to_linear709(o) * (SDR_UI_NITS / 80.0);
+    return float4(max(ui_scrgb + s.rgb * (1.0 - a), 0.0), 1.0);
+}
+
 // The interface plane alone, scaled, its premultiplied alpha kept: for frame
 // generation, which composes it over every frame itself.
 [RootSignature(RS)]
 float4 plane(V v) : SV_Target {
     return over.SampleLevel(smooth_, v.uv, 0);
 }
+
+// Resamples an SDR sRGB UI plane into an HDR10 PQ BT.2020 target, preserving alpha.
+[RootSignature(RS)]
+float4 plane_sdr_to_pq(V v) : SV_Target {
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float a = saturate(o.a);
+    if (a <= 1e-4 && max(o.r, max(o.g, o.b)) <= 1e-4) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float3 ui_nits = bt709_to_bt2020(premul_srgb_ui_to_linear709(o)) * SDR_UI_NITS;
+    return float4(nits_to_pq(ui_nits), a);
+}
 "#;
+
+/// Color-space transfer used when compositing the overlay plane over the scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlendMode {
+    /// SDR over SDR (or same-space linear).
+    Sdr,
+    /// Premultiplied sRGB BT.709 UI over an HDR10 ST.2084 PQ BT.2020 scene.
+    Hdr10SdrUi,
+    /// HDR10 ST.2084 PQ BT.2020 overlay over an HDR10 ST.2084 PQ BT.2020 scene.
+    Hdr10HdrUi,
+    /// Premultiplied sRGB BT.709 UI over a linear scRGB (`RGBA16F`) scene.
+    ScRgbSdrUi,
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    pso_hdr10_sdr_ui: Option<ID3D12PipelineState>,
+    pso_hdr10_hdr_ui: Option<ID3D12PipelineState>,
+    pso_scrgb_sdr_ui: Option<ID3D12PipelineState>,
     plane: ID3D12PipelineState,
+    plane_sdr_to_pq: Option<ID3D12PipelineState>,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
 }
@@ -80,6 +191,20 @@ impl Composer {
             compile(s!("ps"), s!("ps_5_1"))?,
             compile(s!("plane"), s!("ps_5_1"))?,
         );
+        let hdr10_target = format == DXGI_FORMAT_R10G10B10A2_UNORM;
+        let scrgb_target = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let ps_hdr10_sdr_ui = hdr10_target
+            .then(|| compile(s!("ps_hdr10_sdr_ui"), s!("ps_5_1")))
+            .transpose()?;
+        let ps_hdr10_hdr_ui = hdr10_target
+            .then(|| compile(s!("ps_hdr10_hdr_ui"), s!("ps_5_1")))
+            .transpose()?;
+        let plane_sdr_to_pq = hdr10_target
+            .then(|| compile(s!("plane_sdr_to_pq"), s!("ps_5_1")))
+            .transpose()?;
+        let ps_scrgb_sdr_ui = scrgb_target
+            .then(|| compile(s!("ps_scrgb_sdr_ui"), s!("ps_5_1")))
+            .transpose()?;
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
             let bytes = |b: &ID3DBlob| {
@@ -115,10 +240,25 @@ impl Composer {
             let pso = device.CreateGraphicsPipelineState(&desc)?;
             desc.PS = code(&plane);
             let plane = device.CreateGraphicsPipelineState(&desc)?;
+            let mut make_opt = |blob: Option<ID3DBlob>| -> windows::core::Result<Option<ID3D12PipelineState>> {
+                let Some(b) = blob else {
+                    return Ok(None);
+                };
+                desc.PS = code(&b);
+                Ok(Some(device.CreateGraphicsPipelineState(&desc)?))
+            };
+            let pso_hdr10_sdr_ui = make_opt(ps_hdr10_sdr_ui)?;
+            let pso_hdr10_hdr_ui = make_opt(ps_hdr10_hdr_ui)?;
+            let pso_scrgb_sdr_ui = make_opt(ps_scrgb_sdr_ui)?;
+            let plane_sdr_to_pq = make_opt(plane_sdr_to_pq)?;
             Ok(Composer {
                 root,
                 pso,
+                pso_hdr10_sdr_ui,
+                pso_hdr10_hdr_ui,
+                pso_scrgb_sdr_ui,
                 plane,
+                plane_sdr_to_pq,
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
@@ -143,15 +283,23 @@ impl Composer {
         back: &ID3D12Resource,
         back_size: (u32, u32),
         rect: (u32, u32, u32, u32),
+        mode: BlendMode,
     ) -> windows::core::Result<()> {
-        let pso = self.pso.clone();
+        let pso = match mode {
+            BlendMode::Hdr10SdrUi => self.pso_hdr10_sdr_ui.as_ref().unwrap_or(&self.pso),
+            BlendMode::Hdr10HdrUi => self.pso_hdr10_hdr_ui.as_ref().unwrap_or(&self.pso),
+            BlendMode::ScRgbSdrUi => self.pso_scrgb_sdr_ui.as_ref().unwrap_or(&self.pso),
+            BlendMode::Sdr => &self.pso,
+        }
+        .clone();
         let black = [0.0, 0.0, 0.0, 1.0];
         self.draw(host, slot, list, &pso, planes, (back, back_size), rect, black)
     }
 
     /// `plane` (pixel-shader readable) scaled into `rect` of `target` (a
     /// render target of `size`), alpha and all, transparent around it. Uses
-    /// `slot`'s views like [`record`](Self::record).
+    /// `slot`'s views like [`record`](Self::record). When `sdr_to_pq` is true,
+    /// encodes the SDR sRGB UI plane into HDR10 ST.2084 PQ BT.2020.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn resample(
         &mut self,
@@ -162,8 +310,14 @@ impl Composer {
         target: &ID3D12Resource,
         size: (u32, u32),
         rect: (u32, u32, u32, u32),
+        sdr_to_pq: bool,
     ) -> windows::core::Result<()> {
-        let pso = self.plane.clone();
+        let pso = if sdr_to_pq {
+            self.plane_sdr_to_pq.as_ref().unwrap_or(&self.plane)
+        } else {
+            &self.plane
+        }
+        .clone();
         let clear = [0.0; 4];
         self.draw(host, slot, list, &pso, [plane, plane], (target, size), rect, clear)
     }
@@ -354,6 +508,7 @@ mod tests {
                     &output,
                     (3, 1),
                     (0, 0, 3, 1),
+                    BlendMode::Sdr,
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(
@@ -381,6 +536,144 @@ mod tests {
                 );
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    /// Composites an 8-bit SDR sRGB UI plane over a 10-bit HDR10 PQ BT.2020
+    /// scene on the GPU and verifies:
+    /// 1. Transparent UI pixel passes the HDR10 PQ scene through unchanged.
+    /// 2. Opaque SDR white UI pixel maps to ITU-R BT.2408 reference white
+    ///    (~203 nits -> PQ ~0.5807 -> 10-bit ~594, NOT 1023 / 10,000 nits).
+    /// 3. Half-opaque SDR white UI blends in linear nits over the HDR10 scene.
+    #[test]
+    fn composes_sdr_ui_over_hdr10_scene_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipping HDR10 display-plane readback: no D3D12 device");
+            return;
+        };
+        let hdr_fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let sdr_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let mut compositor = Composer::new(host, hdr_fmt).unwrap();
+        let list = host.new_list().unwrap();
+        let make_tex = |width: u64, format: DXGI_FORMAT| -> ID3D12Resource {
+            let mut resource = None;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap()
+            };
+            resource.unwrap()
+        };
+        let scene = make_tex(1, hdr_fmt);
+        let ui = make_tex(3, sdr_fmt);
+        let output = make_tex(3, hdr_fmt);
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let cmds = &list.list;
+        // PQ ~0.5081 (~100 nits red), 0 green, 0 blue in BT.2020.
+        let scene_pq = [0.5081f32, 0.0, 0.0, 1.0];
+        unsafe {
+            cmds.ClearRenderTargetView(host.rtv(Some(&scene), None), &scene_pq, None);
+            let ui_rtv = host.rtv(Some(&ui), None);
+            // Premultiplied sRGB UI pixels: transparent, 50% white, 100% white.
+            let ui_colors = [
+                [0.0, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.5, 0.5],
+                [1.0, 1.0, 1.0, 1.0],
+            ];
+            for (i, color) in ui_colors.iter().enumerate() {
+                let rect = windows::Win32::Foundation::RECT {
+                    left: i as i32,
+                    right: i as i32 + 1,
+                    top: 0,
+                    bottom: 1,
+                };
+                cmds.ClearRenderTargetView(ui_rtv, color, Some(&[rect]));
+            }
+            cmds.ResourceBarrier(&[
+                crate::host::transition(&scene, target, read),
+                crate::host::transition(&ui, target, read),
+            ]);
+            compositor
+                .record(
+                    host,
+                    0,
+                    cmds,
+                    [(&scene, hdr_fmt), (&ui, sdr_fmt)],
+                    &output,
+                    (3, 1),
+                    (0, 0, 3, 1),
+                    BlendMode::Hdr10SdrUi,
+                )
+                .unwrap();
+            cmds.ResourceBarrier(&[crate::host::transition(
+                &output,
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let (buffer, footprint) =
+                crate::bench::read_back(&host.device, cmds, &output).unwrap();
+            list.close();
+            host.execute(&[&list]);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let start = mapped.cast::<u8>().add(footprint.Offset as usize);
+            let raw: [u8; 12] = std::slice::from_raw_parts(start, 12).try_into().unwrap();
+            buffer.Unmap(0, None);
+            let unpack = |idx: usize| -> [u32; 3] {
+                let v = u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap());
+                [v & 0x3ff, (v >> 10) & 0x3ff, (v >> 20) & 0x3ff]
+            };
+            let p0 = unpack(0); // transparent UI -> exact scene passthrough (~520, 0, 0)
+            let p1 = unpack(1); // 50% white UI + 50% 100-nit red scene
+            let p2 = unpack(2); // opaque SDR white -> ~203 nits PQ (~594, 594, 594)
+            assert!(
+                p0[0].abs_diff(520) <= 3 && p0[1] == 0 && p0[2] == 0,
+                "transparent UI should preserve HDR10 scene: got {p0:?}"
+            );
+            // 100% SDR white at 203 nits -> PQ(203/10000) = 0.58069 * 1023 = 594.
+            for ch in p2 {
+                assert!(
+                    ch.abs_diff(594) <= 6,
+                    "opaque SDR white should map to ~203 nits PQ (~594/1023), got {p2:?}"
+                );
+            }
+            // 50% SDR white (cov=1.0, a=0.5 -> ~101.5 nits white) + 50% of 100-nit red scene
+            // -> R ≈ 151.5 nits (PQ ~0.550 -> ~563), G/B ≈ 101.5 nits (PQ ~0.509 -> ~521).
+            assert!(
+                p1[0] > p1[1] && p1[1].abs_diff(521) <= 10 && p1[0].abs_diff(563) <= 10,
+                "half-opaque SDR white over HDR10 red scene unexpected: got {p1:?}"
+            );
         }
     }
 }

@@ -43,56 +43,35 @@ fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
     matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
 }
 
-/// The largest built-in render scale that fits in Series X's fixed 2,199 MiB
-/// write-combined GPU heap (image `+0x61862b8`, allocator `0x1471c2808`) at
-/// `3840x2160` output. Stock Series X uses `2/3` (`2560x1440` internal);
-/// `0.67` (`2572x1447`) boots, while `0.75`, `0.85`, and `1.0` overflow the
-/// heap and hit the title's allocator OOM `int3` at `+0x2219650` during init
-/// (#1017).
+/// Computes the internal render dimensions the title will create targets at,
+/// used to expand Series X Pool 2 and transient page budgets automatically
+/// whenever internal resolution exceeds `2560x1440` (`#1017`).
 #[cfg(any(windows, test))]
-const SERIES_X_4K_MAX_RENDER_SCALE: f32 = 0.67;
-
-/// Returns `Some(scale)` when `VICTORY_RENDER_SCALE` would make the Series X
-/// built-in upscaler exceed the title's 2,199 MiB GPU render-target heap
-/// (`3840x2160` output with scale > `0.67`), so startup can clear it back to
-/// stock `2/3` (`2560x1440` internal) instead of crashing at `+0x2219650`
-/// (#1017).
-#[cfg(any(windows, test))]
-fn ignore_4k_render_scale(
+fn configured_render_size(
     console: Console,
-    fsr_active: bool,
-    output: Option<&str>,
-    asked_scale: Option<&str>,
-) -> Option<f32> {
-    if !matches!(console, Console::SeriesX) || fsr_active {
-        return None;
-    }
-    let scale = asked_scale
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f32>().ok())
-        .filter(|s| (0.5..=1.0).contains(s))?;
-    if scale <= SERIES_X_4K_MAX_RENDER_SCALE {
-        return None;
-    }
-    // Match `victory_loader::resolution::asked_output`: unset defaults to
-    // 2560x1440, while `native` or any unrecognized value leaves the title's
-    // stock 3840x2160 output.
-    let (w, h) = match output.map(str::trim) {
-        None => (2560, 1440),
-        Some(spec) if spec.eq_ignore_ascii_case("native") => (3840, 2160),
-        Some(spec) => spec
-            .split_once(['x', 'X'])
-            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
-            .filter(|size| {
-                matches!(
-                    size,
-                    (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)
-                )
-            })
-            .unwrap_or((3840, 2160)),
+    fsr_scale: Option<f32>,
+    output: Option<(u32, u32)>,
+    upscaler: Option<u32>,
+    render_scale: Option<f32>,
+    ffx_scale: Option<f32>,
+) -> (u32, u32) {
+    let default_output = match console {
+        Console::SeriesX => (3840, 2160),
+        Console::SeriesS => SERIES_S_LARGEST_OUTPUT,
     };
-    (w > 2560 || h > 1440).then_some(scale)
+    let output = output.unwrap_or(default_output);
+    let scale = if let Some(scale) = fsr_scale {
+        scale
+    } else if upscaler == Some(7) {
+        let default_ffx = match console {
+            Console::SeriesX => 1.0,
+            Console::SeriesS => 2.0 / 3.0,
+        };
+        ffx_scale.unwrap_or(default_ffx)
+    } else {
+        render_scale.unwrap_or(2.0 / 3.0)
+    };
+    victory_loader::pool_sizes::render_size(output, scale)
 }
 
 /// For the Series S profile: the output size to set when none was asked
@@ -180,8 +159,34 @@ pub fn run(
     let cfg = victory_core::Config::load()?;
     victory_core::menu::clear_attention();
     let mut fsr = fsr::FsrPreset::requested()?;
+    let mut xess = fsr::XessPreset::requested()?;
     // A switch that can't work here is turned off for this run, and the menu
     // marks it, instead of the game not starting.
+    if xess.is_some() && !matches!(console, Console::SeriesX) {
+        victory_core::menu::needs_attention(
+            "VICTORY_XESS",
+            "XeSS presets need the Series X profile (CONSOLE=series-x); use VICTORY_XESS_HOST=1 on Series S",
+        );
+        // SAFETY: nothing else is running yet; the title has not started.
+        unsafe { std::env::set_var("VICTORY_XESS", "0") };
+        xess = None;
+    } else if xess.is_some() && cfg.xess_dir.is_none() {
+        victory_core::menu::needs_attention(
+            "VICTORY_XESS",
+            "libxess.dll not found (run ./setup.sh xess)",
+        );
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_XESS", "0") };
+        xess = None;
+    }
+    // Quality presets (high/balanced/etc.) set VICTORY_FSR by default, so an
+    // explicit valid VICTORY_XESS overrides VICTORY_FSR for this run.
+    if xess.is_some() && fsr.is_some() {
+        tracing::info!("VICTORY_XESS overrides VICTORY_FSR for this run");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_FSR", "0") };
+        fsr = None;
+    }
     if fsr.is_some() && !matches!(console, Console::SeriesX) {
         victory_core::menu::needs_attention(
             "VICTORY_FSR",
@@ -211,27 +216,12 @@ pub fn run(
         // SAFETY: the title has not started.
         unsafe { std::env::remove_var("VICTORY_FFX_SCALE") };
     }
-    // Guard Series X 4K against built-in render scales above 0.67 (including
-    // when FSR fell back above for missing deps/fsr4/ DLLs): larger-than-1440p
-    // internal targets overflow the title's 2,199 MiB GPU heap (#1017).
-    if let Some(scale) = ignore_4k_render_scale(
-        console,
-        fsr.is_some(),
-        std::env::var("VICTORY_OUTPUT").ok().as_deref(),
-        std::env::var("VICTORY_RENDER_SCALE").ok().as_deref(),
-    ) {
-        let why = format!(
-            "scale {scale} at 3840x2160 exceeds the title's 2199 MiB render-target heap \
-             (max {SERIES_X_4K_MAX_RENDER_SCALE} at 4K; using default 2/3 = 2560x1440 internal)"
-        );
-        tracing::warn!(scale, "VICTORY_RENDER_SCALE ignored: {why}");
-        victory_core::menu::needs_attention("VICTORY_RENDER_SCALE", &why);
-        // SAFETY: nothing else is running yet; the title has not started.
-        unsafe { std::env::remove_var("VICTORY_RENDER_SCALE") };
-    }
-    // With FSR the output size is the only resolution switch kept
+    // With FSR or XeSS the output size is the only resolution switch kept
     // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
-    let fsr_output = fsr.and_then(|_| victory_loader::resolution::asked_output());
+    let preset_active = fsr.is_some() || xess.is_some();
+    let preset_output = preset_active
+        .then(victory_loader::resolution::asked_output)
+        .flatten();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -260,9 +250,41 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
-    let mut host_fsr_serving = false;
-    let image = if let Some(preset) = fsr {
-        let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);
+    // Stream early `.pso` blobs into RAM on a background thread while the image
+    // maps and the title boots, hiding wineserver open/read latency.
+    if execute {
+        victory_hle::known_pipelines::start_preload();
+    }
+    let mut host_upscaler_serving = false;
+    let image = if let Some(preset) = xess {
+        let output = preset_output.map_or([3840, 2160], |(w, h)| [w, h]);
+        fsr::prepare_xess(&mut prepared, preset, output)?;
+        let dir = cfg.xess_dir.as_deref().context(
+            "XeSS requires libxess.dll. Set VICTORY_XESS_DIR or [paths].xess_dir to its folder.",
+        )?;
+        // Select the provider before the first lookup builds the import registry.
+        victory_hle::modules::fidelityfx::use_xess_dir(dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+            match cfg.fidelityfx_dir.as_deref() {
+                Some(ffx_dir) => match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir)
+                {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                },
+                None => eprintln!(
+                    "VIctory: no frame generation: amd_fidelityfx_framegeneration_dx12.dll not found (run ./setup.sh fsr4)"
+                ),
+            }
+        }
+        // SAFETY: Windows supports setting the environment across threads.
+        // No title code has run or queried DXGI yet.
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        let cache = cfg.cache_subdir(&format!("images/xess-{}-sdr", preset.name()))?;
+        victory_loader::load(&prepared, &cache)?
+    } else if let Some(preset) = fsr {
+        let output = preset_output.map_or([3840, 2160], |(w, h)| [w, h]);
         fsr::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
@@ -283,24 +305,57 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
-        // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
-        // the title's own upscaling at its own sizes, on any console
+        // `VICTORY_XESS_HOST=1` / `VICTORY_FSR_HOST=1` (off by default): serve
+        // the title's own FidelityFX upscaling at its own sizes on any console
         // profile; on Series S that is the title's 720p -> 1080p FSR, whose
         // console programs are translated otherwise.
+        let host_xess = std::env::var("VICTORY_XESS_HOST").is_ok_and(|v| v.trim() == "1");
         let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
-        if host_fsr && cfg.fidelityfx_dir.is_none() {
+        if host_xess && cfg.xess_dir.is_none() {
+            victory_core::menu::needs_attention(
+                "VICTORY_XESS_HOST",
+                "libxess.dll not found (run ./setup.sh xess)",
+            );
+            // SAFETY: no title code has run yet.
+            unsafe { std::env::set_var("VICTORY_XESS_HOST", "0") };
+        } else if host_xess {
+            if host_fsr {
+                tracing::info!("VICTORY_XESS_HOST overrides VICTORY_FSR_HOST for this run");
+                // SAFETY: no title code has run yet.
+                unsafe { std::env::set_var("VICTORY_FSR_HOST", "0") };
+            }
+            let dir = cfg.xess_dir.as_deref().context(
+                "VICTORY_XESS_HOST requires libxess.dll. Set VICTORY_XESS_DIR or [paths].xess_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_xess_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
+            host_upscaler_serving = true;
+            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
+                .is_some_and(|v| v == "1" || v == "4")
+                && let Some(ffx_dir) = cfg.fidelityfx_dir.as_deref()
+            {
+                match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir) {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                }
+            }
+        }
+        if !host_upscaler_serving && host_fsr && cfg.fidelityfx_dir.is_none() {
             victory_core::menu::needs_attention(
                 "VICTORY_FSR_HOST",
                 "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
             );
-        } else if host_fsr {
+            // SAFETY: no title code has run yet.
+            unsafe { std::env::set_var("VICTORY_FSR_HOST", "0") };
+        } else if !host_upscaler_serving && host_fsr {
             let dir = cfg.fidelityfx_dir.as_deref().context(
                 "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
             )?;
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
-            host_fsr_serving = true;
+            host_upscaler_serving = true;
             if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
                 .is_some_and(|v| v == "1" || v == "4")
             {
@@ -359,10 +414,10 @@ pub fn run(
     // the FSR passes fail: the interface draws but the 3D scene stays black
     // (#39, #92). Keep the title's own upscaler (6; 720p -> 1080p at a 1080p
     // output) unless run.conf or the command line chose another.
-    // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
-    // `VICTORY_UPSCALER` always wins over this default.
+    // `VICTORY_FSR_HOST=1` or `VICTORY_XESS_HOST=1` serves FidelityFX on the
+    // host instead; `VICTORY_UPSCALER` always wins over this default.
     if matches!(console, Console::SeriesS)
-        && !host_fsr_serving
+        && !host_upscaler_serving
         && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
     {
         // SAFETY: no title code has run yet.
@@ -508,34 +563,145 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it). FSR's own patch has the
     // upscaler's sites: only the output size goes with it.
+    // Must apply `apply_even_render_size` AFTER `apply_asked`/`apply_output`
+    // (so `FFX_SCALE` matches before `FSR_SIZE` is overwritten), followed by
+    // automatic Pool 2 + transient expansion for internal sizes > 2560x1440.
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        let requested_output = if preset_active {
+            preset_output
+        } else {
+            victory_loader::resolution::asked_output()
+        };
+        let uw_applied = if victory_loader::ultrawide::enabled()
+            && let Some((rx, ry)) = requested_output
+        {
+            let native_render = !preset_active
+                && victory_loader::resolution::asked_render_scale()
+                    .is_some_and(|scale| scale >= 0.99);
+            // SAFETY: the image stays mapped and nothing of it has run yet;
+            // mutually exclusive with `resolution::apply_asked`/`apply_output`
+            // and `pool_sizes::apply` below.
+            let ok = unsafe {
+                victory_loader::ultrawide::apply_boot_patches(
+                    image.base(),
+                    rx,
+                    ry,
+                    None,
+                    victory_loader::ultrawide::asked_hud_scale(),
+                    native_render,
+                    preset_active,
+                )
+            };
+            if ok {
+                println!(
+                    "ultrawide      {rx}x{ry} (aspect {:.4}, hud_scale {:.2})",
+                    f64::from(rx) / f64::from(ry),
+                    victory_loader::ultrawide::asked_hud_scale()
+                );
+            } else {
+                victory_core::menu::needs_attention(
+                    "VICTORY_ULTRAWIDE",
+                    "native ultrawide patches did not match this title build; falling back to standard resolution path",
+                );
+            }
+            ok
+        } else {
+            false
+        };
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        match fsr {
-            None => unsafe { victory_loader::resolution::apply_asked(image.base(), size) },
-            Some(_) => unsafe {
-                victory_loader::resolution::apply_output(image.base(), size, fsr_output)
-            },
+        let active_output = if uw_applied {
+            requested_output
+        } else if preset_active {
+            unsafe { victory_loader::resolution::apply_output(image.base(), size, preset_output) };
+            preset_output
+        } else {
+            unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+            victory_loader::resolution::asked_output()
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            victory_loader::resolution::apply_even_render_size(image.base(), size, active_output);
+        }
+        if !uw_applied {
+            let render = configured_render_size(
+                console,
+                xess.map(|preset| preset.render_scale())
+                    .or_else(|| fsr.map(|preset| preset.render_scale())),
+                active_output,
+                victory_loader::resolution::asked_upscaler(),
+                victory_loader::resolution::asked_render_scale(),
+                victory_loader::resolution::asked_ffx_scale(),
+            );
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            let pools_ok =
+                unsafe { victory_loader::pool_sizes::apply(image.base(), size, Some(render)) };
+            let pixels = u64::from(render.0) * u64::from(render.1);
+            if pixels > victory_loader::pool_sizes::OWN_PIXELS {
+                if pools_ok {
+                    tracing::info!(
+                        render_w = render.0,
+                        render_h = render.1,
+                        "expanded Pool 2 and transient page budgets for >1440p internal render (recommended: 16 GiB+ VRAM)"
+                    );
+                } else {
+                    victory_core::menu::needs_attention(
+                        "VICTORY_RENDER_SCALE",
+                        "Pool 2 / transient page expansion did not match this title build; internal sizes above 2560x1440 may run out of GPU pool memory",
+                    );
+                }
+            }
         }
     }
-    // Darner's varied weather is opt-in and never affects benchmark routes.
+    // Optional weather fixes (`VICTORY_WEATHER=game|fix|varied`; stock default
+    // `game` untouched; always disabled during benchmark runs and routes).
     #[cfg(windows)]
     if execute {
-        use victory_loader::weather::{Patched, asked, apply_classic};
+        use victory_loader::weather::{Patched, WeatherMode, apply_classic, apply_fix, asked};
+        let size = image.info().size_of_image as usize;
         match asked() {
-            Ok(false) => {}
-            Err(value) => tracing::warn!(%value, "VICTORY_WEATHER: expected game or varied; weather unchanged"),
-            Ok(true) if victory_core::bench::running() || victory_core::bench::route().is_some() => {
-                tracing::info!("VICTORY_WEATHER: varied weather disabled during benchmark runs and routes");
+            Ok(WeatherMode::Off) => {}
+            Err(value) => tracing::warn!(
+                %value,
+                "VICTORY_WEATHER: expected game, fix, or varied; weather unchanged"
+            ),
+            Ok(_) if victory_core::bench::running() || victory_core::bench::route().is_some() => {
+                tracing::info!("VICTORY_WEATHER: weather patches disabled during benchmark runs and routes");
             }
-            Ok(true) => {
+            Ok(WeatherMode::Fix) => {
+                // SAFETY: the title image is mapped and its code has not run.
+                match unsafe { apply_fix(image.base(), size) } {
+                    Patched::Done => println!(
+                        "weather: schedule fix (PengVIn #1209); shifted release hold, day-0 wrap, and persist clear fixed in place"
+                    ),
+                    Patched::Differs => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather schedule fix sites do not match this title build",
+                    ),
+                    Patched::Failed | Patched::RollbackFailed => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather schedule fix failed to allocate stub or unwind table",
+                    ),
+                }
+            }
+            Ok(WeatherMode::Classic) => {
                 // SAFETY: the title image is mapped and its code has not run.
                 match unsafe { apply_classic(image.base(), image.info()) } {
-                    Patched::Done => println!("weather: varied (Darner / VI-Patch); story and season restrictions disabled"),
-                    Patched::Differs => victory_core::menu::needs_attention("VICTORY_WEATHER", "weather sites do not match this title build"),
-                    Patched::Failed => victory_core::menu::needs_attention("VICTORY_WEATHER", "weather patch failed; original bytes restored"),
-                    Patched::RollbackFailed => anyhow::bail!("weather patch rollback failed; refusing to run a partially patched title"),
+                    Patched::Done => println!(
+                        "weather: varied (Darner / VI-Patch); story and season restrictions disabled"
+                    ),
+                    Patched::Differs => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather sites do not match this title build",
+                    ),
+                    Patched::Failed => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather patch failed; original bytes restored",
+                    ),
+                    Patched::RollbackFailed => anyhow::bail!(
+                        "weather patch rollback failed; refusing to run a partially patched title"
+                    ),
                 }
             }
         }
@@ -546,7 +712,13 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::detail::apply_asked(image.base(), size) };
+        unsafe {
+            victory_loader::detail::apply_asked(
+                image.base(),
+                size,
+                matches!(console, Console::SeriesS),
+            )
+        };
     }
     // The title's pad effects on a DualSense or DualShock 4
     // (VICTORY_DUALSENSE, VICTORY_DUALSHOCK) and their log
@@ -1066,53 +1238,48 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::{ignore_4k_render_scale, ignore_ffx_scale, series_s_output, Console};
+    use super::{configured_render_size, ignore_ffx_scale, series_s_output, Console};
 
     #[test]
-    fn series_x_4k_guards_render_scale_above_067_without_fsr() {
-        for output in [Some("3840x2160"), Some("3840X2160"), Some("native"), Some(""), Some("bad")] {
-            for scale in ["0.75", "0.85", "1.0", " 1.0 "] {
-                assert!(
-                    ignore_4k_render_scale(Console::SeriesX, false, output, Some(scale)).is_some(),
-                    "expected guard for output={output:?} scale={scale}"
-                );
-                // Active FSR ignores VICTORY_RENDER_SCALE; do not emit a false warning.
-                assert_eq!(
-                    ignore_4k_render_scale(Console::SeriesX, true, output, Some(scale)),
-                    None,
-                    "expected no guard when FSR active for output={output:?} scale={scale}"
-                );
-            }
-            for safe in [None, Some(""), Some(" "), Some("0.5"), Some("0.6666667"), Some("0.67"), Some("0.4"), Some("1.5"), Some("bad")] {
-                assert_eq!(
-                    ignore_4k_render_scale(Console::SeriesX, false, output, safe),
-                    None,
-                    "expected safe/ignored scale for output={output:?} scale={safe:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn series_x_1440p_and_below_keep_native_render_scale() {
-        for output in [
-            None,
-            Some("2560x1440"),
-            Some("1920x1080"),
-            Some("1664x936"),
-            Some("1280x720"),
-        ] {
-            for scale in ["0.5", "0.67", "0.75", "0.85", "1.0"] {
-                assert_eq!(
-                    ignore_4k_render_scale(Console::SeriesX, false, output, Some(scale)),
-                    None,
-                    "expected allowed scale for output={output:?} scale={scale}"
-                );
-            }
-        }
+    fn configured_render_size_matches_active_upscaler_and_rounds_even() {
+        // Default Series X 4K uses 2/3 -> 2560x1440 (no Pool 2 expansion).
         assert_eq!(
-            ignore_4k_render_scale(Console::SeriesS, false, Some("3840x2160"), Some("1.0")),
-            None
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), None, None, None),
+            (2560, 1440)
+        );
+        // Native 4K with VICTORY_RENDER_SCALE=1.0 -> 3840x2160 (triggers Pool 2 + transient).
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, None, None, Some(1.0), None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), None, Some(0.85), None),
+            (3264, 1836)
+        );
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), None, Some(0.67), None),
+            (2572, 1446)
+        );
+        // Active FSR overrides VICTORY_RENDER_SCALE (e.g. Balanced at 1440p -> 1504x846 even).
+        assert_eq!(
+            configured_render_size(
+                Console::SeriesX,
+                Some(1.0 / 1.7),
+                Some((2560, 1440)),
+                None,
+                Some(1.0),
+                None,
+            ),
+            (1504, 846)
+        );
+        // Upscaler 7 (FidelityFX) defaults to 1.0 on Series X and 2/3 on Series S.
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), Some(7), None, None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            configured_render_size(Console::SeriesS, None, None, Some(7), None, None),
+            (1280, 720)
         );
     }
 

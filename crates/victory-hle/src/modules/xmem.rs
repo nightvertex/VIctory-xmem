@@ -15,10 +15,11 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLoc
 
 use windows_sys::Win32::Foundation::{ERROR_COMMITMENT_LIMIT, HANDLE};
 use windows_sys::Win32::System::Memory::{
-    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER,
-    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
-    MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
-    PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
+    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -190,6 +191,10 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     if !at.is_null() && spanned {
+        RESERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, size);
         victory_gpu::um::span(at as usize, size);
         if reserved {
             victory_gpu::um::lazy::reserved(at as usize, size);
@@ -222,6 +227,11 @@ pub(crate) extern "system" fn XMemVirtualAlloc(
 }
 
 static BACKED: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+/// Spanned reservations made via `XMemVirtualAlloc` / `allocate_unified`,
+/// keyed by base address with their aligned byte length. Used on `MEM_RELEASE`
+/// (where Win32 passes `size == 0`) to unmap any lingering physical-page views.
+static RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
 /// The title's reservations for physical pages that it asked for as
 /// write-combined: base and bytes.
@@ -1019,16 +1029,25 @@ impl Drop for Costed {
 /// its core. Called where that thread maps and submits: lifts a thread that is
 /// below normal to above it.
 pub(crate) fn lift_thread() {
+    use std::cell::Cell;
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
+    thread_local! {
+        static LIFTED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LIFTED.with(Cell::get) {
+        return;
+    }
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
-        if matches!(GetThreadPriority(thread), -2..0) {
+        let prio = GetThreadPriority(thread);
+        if matches!(prio, -2..0) {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
+    LIFTED.with(|c| c.set(true));
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
@@ -1063,7 +1082,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         );
         return std::ptr::null_mut();
     }
-    let ops = match &pages {
+    let mut ops = match &pages {
         Some(numbers) => {
             let table = page_table();
             let ops = numbers
@@ -1085,7 +1104,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         }
         None => (0..n).map(|i| Op::new(base + i * PAGE, None)).collect(),
     };
-    if bind::apply(&mut physical, ops) {
+    if bind::apply(&mut physical, &mut ops) {
         address
     } else {
         std::ptr::null_mut()
@@ -1099,6 +1118,9 @@ pub(crate) extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    if n == 0 {
+        return 1;
+    }
     if addresses.is_null() {
         return 0;
     }
@@ -1182,7 +1204,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         return Box::new(|| false);
     }
     let mut found = true;
-    let planned: Vec<(usize, Option<Slice>)> = {
+    let mut planned: Vec<(usize, Option<Slice>)> = {
         let physical = physical();
         let mut given: HashMap<usize, Option<Slice>> = HashMap::new();
         pages
@@ -1202,20 +1224,26 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         let _costed = Costed::begin(None);
         lift_thread();
         let mut ok = found;
+        let cap = GROUP.min(planned.len());
+        let mut ops: Vec<Op> = Vec::with_capacity(cap);
+        let mut touched: std::collections::HashSet<usize> =
+            std::collections::HashSet::with_capacity(cap);
         let mut at = 0;
         while at < planned.len() {
-            let mut physical = physical();
-            let mut ops: Vec<Op> = Vec::new();
-            let mut touched = std::collections::HashSet::new();
-            for (to, slice) in &planned[at..] {
-                if ops.len() == GROUP || !touched.insert(*to) {
+            ops.clear();
+            touched.clear();
+            while at < planned.len() && ops.len() < GROUP {
+                let to = planned[at].0;
+                if !touched.insert(to) {
                     break;
                 }
-                ops.push(Op::new(*to, slice.clone()));
+                let slice = planned[at].1.take();
+                ops.push(Op::new(to, slice));
                 at += 1;
             }
+            let mut physical = physical();
             let _changing = victory_gpu::title_memory_remapping();
-            ok &= bind::apply(&mut physical, ops);
+            ok &= bind::apply(&mut physical, &mut ops);
         }
         ok
     })
@@ -1372,13 +1400,103 @@ pub(crate) extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL
     moved.into()
 }
 
+/// Measures the full extent of a virtual allocation starting at `address` by
+/// walking contiguous `VirtualQueryEx` regions sharing `AllocationBase`.
+fn allocation_len(address: *const c_void) -> usize {
+    if address.is_null() {
+        return 0;
+    }
+    // SAFETY: `MEMORY_BASIC_INFORMATION` is plain data; zeroed is a valid initial value.
+    let zero_info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let process = unsafe { GetCurrentProcess() };
+    let mut cur = address as usize;
+    let mut total = 0usize;
+    loop {
+        let mut info = zero_info;
+        // SAFETY: `info` points to valid stack storage of `MEMORY_BASIC_INFORMATION` size.
+        let got = unsafe {
+            VirtualQueryEx(
+                process,
+                cur as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0
+            || info.State == MEM_FREE
+            || !std::ptr::eq(info.AllocationBase, address)
+            || info.RegionSize == 0
+        {
+            break;
+        }
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if end <= cur {
+            break;
+        }
+        total = end.saturating_sub(address as usize);
+        cur = end;
+    }
+    total
+}
+
+/// Unmaps any physical pages still recorded in `PHYSICAL.views` within the
+/// released virtual range `[start, start + len)` before `VirtualFree` returns
+/// those addresses to the OS (preventing stale views from aliasing reused VAs).
+fn unmap_released(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    let mut physical = physical();
+    let mut shown: Vec<usize> = physical
+        .views
+        .keys()
+        .copied()
+        .filter(|&view| view >= start && view < end)
+        .collect();
+    if shown.is_empty() {
+        return;
+    }
+    shown.sort_unstable();
+    let _changing = victory_gpu::title_memory_remapping();
+    let mut ops: Vec<Op> = shown.iter().map(|&view| Op::new(view, None)).collect();
+    let hidden = bind::apply(&mut physical, &mut ops);
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= 16 || times.is_power_of_two() || !hidden {
+        tracing::warn!(
+            at = format_args!("{start:#x}"),
+            mb = len >> 20,
+            pages = shown.len(),
+            hidden,
+            times,
+            "the title releases a reservation with physical pages still mapped in it; unmapped first"
+        );
+    }
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        let tracked = if kind & MEM_RELEASE != 0 {
+            RESERVATIONS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let released = if kind & MEM_RELEASE != 0 && size == 0 {
+            tracked.max(allocation_len(address))
+        } else {
+            size
+        };
         if kind & MEM_RELEASE != 0 {
+            unmap_released(address as usize, released);
             unback(address as usize);
             victory_gpu::um::span_gone(address as usize);
             COMBINED
@@ -1386,8 +1504,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&(address as usize));
         }
-        victory_gpu::um::lazy::eager(address as usize, size, false);
-        victory_gpu::title_memory_freed(address as usize, size);
+        victory_gpu::um::lazy::eager(address as usize, released, false);
+        victory_gpu::title_memory_freed(address as usize, released);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -1419,8 +1537,13 @@ fn reserve_unified(size: usize, kind: u32) -> *mut c_void {
 fn allocate_unified(size: usize) -> *mut c_void {
     let at = reserve_unified(size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH);
     if !at.is_null() {
+        let span_len = size.next_multiple_of(victory_gpu::um::CELL);
+        RESERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, span_len);
         victory_gpu::title_memory_allocated(at as usize, size);
-        victory_gpu::um::span(at as usize, size.next_multiple_of(victory_gpu::um::CELL));
+        victory_gpu::um::span(at as usize, span_len);
         back(at as usize, size.next_multiple_of(4096), false);
     }
     at
@@ -1604,5 +1727,37 @@ mod tests {
             assert!(report.contains("Windows paging file size"));
         }
         assert!(!fallback.contains("System commit:"));
+    }
+
+    #[test]
+    fn allocation_len_measures_whole_split_reservation() {
+        assert_eq!(allocation_len(std::ptr::null()), 0);
+        // Reserve 256 KiB and commit only the middle 64 KiB so VirtualQueryEx
+        // sees three distinct regions sharing the same AllocationBase.
+        let p = unsafe { VirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!p.is_null());
+        let mid = unsafe {
+            VirtualAlloc(
+                p.cast::<u8>().add(PAGE).cast(),
+                PAGE,
+                MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!mid.is_null());
+        assert_eq!(allocation_len(p), 4 * PAGE);
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn scatter_map_zero_pages_succeeds_even_with_null_pointers() {
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(std::ptr::null(), 0, std::ptr::null()),
+            1
+        );
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(std::ptr::null(), 1, std::ptr::null()),
+            0
+        );
     }
 }

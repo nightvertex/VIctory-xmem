@@ -16,6 +16,9 @@ use victory_shader::emit::host::{Host, stub_ps, stub_vs};
 fn main() {
     victory_shader::emit::set_host_max_wave(64);
     victory_shader::emit::set_host_rdna(true);
+    if std::env::var_os("VICTORY_RADV_BRIDGES").is_none_or(|v| v != "0") {
+        victory_shader::emit::set_host_radv(true);
+    }
     if std::env::var_os("VICTORY_BVH_HARDWARE").is_some_and(|v| v == "1") {
         victory_shader::emit::set_host_bvh(true);
     }

@@ -144,14 +144,15 @@ pub fn use_frame_generation(dir: &std::path::Path) -> Result<String, String> {
     crate::framegen::load(dir)
 }
 
-/// Records the active FidelityFX upscaler version string (e.g. `"4.1.2"` or `"3.1.6"`).
+/// Records the active host upscaler version string (e.g. `"4.1.2"`, `"3.1.6"`, or `"XeSS 3.0.2"`).
 pub fn set_upscaler_version(version: String) {
     let _ = UPSCALER_VERSION.set(version);
 }
 
-/// Returns `"FSR 3"` if a 3.x host upscaler was selected, otherwise `"FSR 4"`.
+/// Returns the display and compact HUD labels for the active host upscaler.
 pub(crate) fn upscaler_label() -> (&'static str, &'static str) {
     match UPSCALER_VERSION.get() {
+        Some(v) if v.starts_with("XeSS") => ("XeSS", "XeSS"),
         Some(v) if v.starts_with("3.") => ("FSR 3", "FSR3"),
         _ => ("FSR 4", "FSR4"),
     }

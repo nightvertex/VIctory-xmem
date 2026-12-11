@@ -24,6 +24,8 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod staging_pool;
+
 /// What the card is given for a stretch of title memory: the title's own
 /// memory, placed (`crate::inplace`); zeros where that cannot be
 /// ([`Shadow::hole`]); or a copy with two sides for the programs that find
@@ -784,11 +786,20 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
-        if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
+        if let Some(card) = self.card.take().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
             CARD_RESERVED.fetch_sub(card.size, Ordering::Relaxed);
+            // The final Arc has gone, including refreshes and card plans.
+            // A separately retained COM resource must not be reused.
+            if !self.window {
+                staging_pool::give(card.staging, self.data, card.size);
+            }
         }
     }
+}
+
+pub(crate) fn trim_staging_pool() {
+    staging_pool::trim();
 }
 
 #[cfg(test)]
@@ -1959,7 +1970,11 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(size)?;
+    let (staging, data) = if !by_address && room {
+        staging_pool::take(size).or_else(|| host.shared_buffer(size))?
+    } else {
+        host.shared_buffer(size)?
+    };
     let on_card = if room {
         reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
     } else {

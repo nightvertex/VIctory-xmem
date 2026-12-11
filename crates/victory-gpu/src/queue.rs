@@ -63,6 +63,13 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// Wakes the submitting lane even when its queue is empty (e.g. when the GPU
+/// catches up while a direct-framegen real present is deferred).
+#[cfg(windows)]
+pub(crate) fn wake_idle() {
+    behind::wake_idle();
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {
@@ -209,13 +216,33 @@ struct RetailPlane {
 #[cfg(windows)]
 const _: () = assert!(size_of::<RetailPlane>() == 72);
 
+/// DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 (linear scRGB HDR).
+pub(crate) const COLOR_SPACE_SCRGB_LINEAR: u32 = 10;
+/// DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 (HDR10 ST.2084 PQ, BT.2020).
+pub(crate) const COLOR_SPACE_HDR10_PQ: u32 = 12;
+
+/// Whether a presented plane carries HDR content, based on its `PresentX`
+/// `color_space` field or (when `hdr_enabled`) its 10-bit / half-float format.
+fn plane_is_hdr(color_space: u32, format: u32, hdr_enabled: bool) -> bool {
+    matches!(color_space, COLOR_SPACE_HDR10_PQ | COLOR_SPACE_SCRGB_LINEAR)
+        || (hdr_enabled && matches!(format, 9..=14 | 23..=25))
+}
+
+/// In HDR two-plane presentation the title puts the 4K SDR UI in plane 0 and
+/// the HDR10 scene in plane 1 (the opposite of SDR two-plane presentation,
+/// where plane 0 is the scene and plane 1 is the UI). Swap them so the HDR
+/// scene is always the base plane and the SDR UI is composited over it.
+fn should_swap_two_planes(plane0_hdr: bool, plane1_hdr: bool) -> bool {
+    !plane0_hdr && plane1_hdr
+}
+
 /// Says once that the title presents more than one plane and what the second
-/// one is (it is shown over the first).
+/// one is.
 #[cfg(windows)]
 fn planes_seen(planes: u32, parameters: *const Plane) {
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        let second = overlay_resource(parameters);
+        let second = read_retail_plane(parameters, 1).map(|(r, _)| r);
         tracing::info!(
             planes,
             second = ?second,
@@ -225,29 +252,30 @@ fn planes_seen(planes: u32, parameters: *const Plane) {
     }
 }
 
+/// Reads the resource and color space of plane `index` at the 72-byte retail
+/// `PresentX` stride. Returns `None` if memory is unreadable or no valid
+/// resource is present.
 #[cfg(windows)]
-fn overlay_resource(parameters: *const Plane) -> Option<This> {
-    // Read only the second prefix at the 72-byte retail PresentX stride. A
-    // caller using a different layout can still present its base plane safely.
-    let second = parameters
+fn read_retail_plane(parameters: *const Plane, index: usize) -> Option<(This, u32)> {
+    let at = parameters
         .cast::<RetailPlane>()
-        .wrapping_add(1)
+        .wrapping_add(index)
         .cast::<u8>();
-    let mut prefix = [0; size_of::<Plane>()];
-    if !crate::host::read_into(second, &mut prefix) {
+    let mut raw = [0u8; size_of::<RetailPlane>()];
+    if !crate::host::read_into(at, &mut raw) {
         return None;
     }
-    // SAFETY: the prefix has the C layout above and its bytes were copied.
-    let plane = unsafe { prefix.as_ptr().cast::<Plane>().read_unaligned() };
-    let mut pointer = [0; size_of::<This>()];
-    if plane.count == 0
-        || plane.resources.is_null()
-        || !crate::host::read_into(plane.resources.cast(), &mut pointer)
+    // SAFETY: `RetailPlane` has the C layout above and its bytes were copied.
+    let plane = unsafe { raw.as_ptr().cast::<RetailPlane>().read_unaligned() };
+    let mut pointer = [0u8; size_of::<This>()];
+    if plane.prefix.count == 0
+        || plane.prefix.resources.is_null()
+        || !crate::host::read_into(plane.prefix.resources.cast(), &mut pointer)
     {
         return None;
     }
     let resource = usize::from_ne_bytes(pointer) as This;
-    crate::resource::is_resource(resource).then_some(resource)
+    crate::resource::is_resource(resource).then_some((resource, plane.color_space))
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -517,7 +545,7 @@ extern "system" fn present(
         } else {
             None
         };
-        let take_copy = |resource: This| {
+        let take_copy = |(resource, color_space): (This, u32)| {
             crate::resource::host_copy(resource).map(|copy| {
                 let state = crate::resource::host_transition(resource, COPY_SOURCE)
                     .map_or(COPY_SOURCE, |(_, before)| before);
@@ -525,23 +553,59 @@ extern "system" fn present(
                 // (Lists not translated yet leave it in no state yet: the
                 // one it is in when its turn in the line comes.)
                 let state = u32::MAX;
-                (resource as usize, copy, state)
+                (resource as usize, copy, state, color_space)
             })
         };
-        let texture = base_res.and_then(take_copy);
-        let overlay = (planes > 1 && !plane_parameters.is_null())
+        let mut base = base_res.map(|r| {
+            let cs = if planes > 1 && !plane_parameters.is_null() {
+                read_retail_plane(plane_parameters, 0).map_or(0, |(_, cs)| cs)
+            } else {
+                0
+            };
+            (r, cs)
+        });
+        let mut over = (planes > 1 && !plane_parameters.is_null())
             .then(|| {
                 planes_seen(planes, plane_parameters);
-                overlay_resource(plane_parameters)
+                read_retail_plane(plane_parameters, 1)
             })
             .flatten()
-            .filter(|&over_res| base_res != Some(over_res))
-            .and_then(take_copy);
+            .filter(|&(over_res, _)| base_res != Some(over_res));
+        if let (Some((p0_res, p0_cs)), Some((p1_res, p1_cs))) = (base, over) {
+            let fmt_of = |r: This| {
+                crate::resource::host_resource(r).map_or(0, |hr| {
+                    // SAFETY: a live host resource.
+                    unsafe { hr.GetDesc() }.Format.0 as u32
+                })
+            };
+            let hdr_on = crate::host::hdr();
+            let p0_fmt = fmt_of(p0_res);
+            let p1_fmt = fmt_of(p1_res);
+            if should_swap_two_planes(
+                plane_is_hdr(p0_cs, p0_fmt, hdr_on),
+                plane_is_hdr(p1_cs, p1_fmt, hdr_on),
+            ) {
+                base = Some((p1_res, p1_cs));
+                over = Some((p0_res, p0_cs));
+                static SWAPPED: AtomicBool = AtomicBool::new(false);
+                if !SWAPPED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        plane0_format = p0_fmt,
+                        plane0_color_space = p0_cs,
+                        plane1_format = p1_fmt,
+                        plane1_color_space = p1_cs,
+                        "HDR two-plane present: plane 1 is the HDR scene and plane 0 is the SDR overlay; placing scene under overlay"
+                    );
+                }
+            }
+        }
+        let texture = base.and_then(take_copy);
+        let overlay = over.and_then(take_copy);
         let resource = texture.as_ref().map_or(0, |t| t.0);
         behind::present(
             this,
-            texture.map(|(_, copy, state)| (copy, state)),
-            overlay.map(|(_, copy, state)| (copy, state)),
+            texture.map(|(_, copy, state, cs)| (copy, state, cs)),
+            overlay.map(|(_, copy, state, cs)| (copy, state, cs)),
             Shown { frame, resource },
         );
     }
@@ -573,13 +637,14 @@ struct Shown {
 fn show_planes(
     texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     state: u32,
-    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>,
+    color_space: u32,
+    overlay: Option<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u32)>,
     what: Shown,
 ) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(texture, state, overlay, what.frame);
+    let shown = host.present_planes(texture, state, color_space, overlay, what.frame);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -888,5 +953,35 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[test]
+    fn hdr_two_plane_puts_hdr_scene_under_sdr_ui() {
+        // SDR two-plane: plane 0 is scene (fmt=28, cs=0), plane 1 is UI (fmt=28, cs=0).
+        assert!(!should_swap_two_planes(
+            plane_is_hdr(0, 28, false),
+            plane_is_hdr(0, 28, false),
+        ));
+        // HDR10 two-plane (retail GTA VI): plane 0 is 4K SDR UI (fmt=28, cs=0),
+        // plane 1 is HDR10 PQ scene (fmt=24, cs=12) -> must swap.
+        assert!(should_swap_two_planes(
+            plane_is_hdr(0, 28, true),
+            plane_is_hdr(COLOR_SPACE_HDR10_PQ, 24, true),
+        ));
+        // Even if color_space is 0 on a 10-bit plane while VICTORY_HDR=1, format identifies HDR.
+        assert!(should_swap_two_planes(
+            plane_is_hdr(0, 28, true),
+            plane_is_hdr(0, 24, true),
+        ));
+        // If plane 0 is already HDR and plane 1 is SDR, keep order.
+        assert!(!should_swap_two_planes(
+            plane_is_hdr(COLOR_SPACE_HDR10_PQ, 24, true),
+            plane_is_hdr(0, 28, true),
+        ));
+        // If both planes are HDR, keep order.
+        assert!(!should_swap_two_planes(
+            plane_is_hdr(COLOR_SPACE_HDR10_PQ, 24, true),
+            plane_is_hdr(COLOR_SPACE_HDR10_PQ, 24, true),
+        ));
     }
 }

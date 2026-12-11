@@ -171,9 +171,99 @@ pub(crate) fn place(
 
 static OBSERVED: crate::watch::Bits = crate::watch::Bits::new();
 
+/// Small-or-set collection of virtual 64 KiB page addresses showing one
+/// physical page: keeps normal 1..=16-view pages inline in a tiny `Vec` and
+/// promotes heavily aliased pages (e.g. `CopyPageMappingsBatchX`
+/// `REUSE_SINGLE_TILE` dummy/tail tiles) to a `HashSet` for O(1) insert/remove.
+enum ShownPages {
+    Small(Vec<usize>),
+    Many(std::collections::HashSet<usize>),
+}
+
+impl Default for ShownPages {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl ShownPages {
+    const SMALL_LIMIT: usize = 16;
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(v) => v.len(),
+            Self::Many(s) => s.len(),
+        }
+    }
+
+    fn insert(&mut self, page: usize) {
+        match self {
+            Self::Small(v) => {
+                if v.contains(&page) {
+                    return;
+                }
+                if v.len() < Self::SMALL_LIMIT {
+                    v.push(page);
+                } else {
+                    let mut set = std::collections::HashSet::with_capacity(v.len() * 2);
+                    set.extend(v.drain(..));
+                    set.insert(page);
+                    *self = Self::Many(set);
+                }
+            }
+            Self::Many(s) => {
+                s.insert(page);
+            }
+        }
+    }
+
+    fn remove(&mut self, page: usize) {
+        match self {
+            Self::Small(v) => {
+                if let Some(pos) = v.iter().position(|&shown| shown == page) {
+                    v.swap_remove(pos);
+                }
+            }
+            Self::Many(s) => {
+                s.remove(&page);
+            }
+        }
+    }
+
+    fn to_vec(&self) -> Vec<usize> {
+        match self {
+            Self::Small(v) => v.clone(),
+            Self::Many(s) => s.iter().copied().collect(),
+        }
+    }
+
+    fn iter(&self) -> ShownPagesIter<'_> {
+        match self {
+            Self::Small(v) => ShownPagesIter::Small(v.iter()),
+            Self::Many(s) => ShownPagesIter::Many(s.iter()),
+        }
+    }
+}
+
+enum ShownPagesIter<'a> {
+    Small(std::slice::Iter<'a, usize>),
+    Many(std::collections::hash_set::Iter<'a, usize>),
+}
+
+impl Iterator for ShownPagesIter<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(it) => it.next().copied(),
+            Self::Many(it) => it.next().copied(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PhysicalPage {
-    shown: Vec<usize>,
+    shown: ShownPages,
     version: std::sync::atomic::AtomicU64,
     follow: std::sync::atomic::AtomicBool,
     /// The frame a look last set the page's guard again
@@ -306,8 +396,9 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
                 OBSERVED.set(at / K64 + k);
             }
             let shown = &mut page.shown;
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
+            let before = shown.len();
+            shown.insert(at + k * K64);
+            let twice = before < 2 && shown.len() == 2;
             v.pages_twice += usize::from(twice);
         }
     }
@@ -344,16 +435,23 @@ pub(crate) fn views_insert_batch(runs: &[(usize, usize, usize, u64)]) -> Vec<(us
                 OBSERVED.set(at / K64 + k);
             }
             let shown = &mut page.shown;
-            shown.push(at + k * K64);
+            let before = shown.len();
+            shown.insert(at + k * K64);
             let n_shown = shown.len();
-            v.pages_twice += usize::from(n_shown == 2);
-            if n_shown >= 2 {
+            v.pages_twice += usize::from(before < 2 && n_shown == 2);
+            // Pages shown in more than `MANY_VIEWS` are skipped by
+            // `views_of_section`; avoid redundant alias notifications for them.
+            if (2..=crate::watch::MANY_VIEWS).contains(&n_shown) {
                 aliased = true;
             }
         }
         if aliased {
             notify.push((section, offset, len));
         }
+    }
+    if notify.len() > 1 {
+        notify.sort_unstable();
+        notify.dedup();
     }
     notify
 }
@@ -402,7 +500,7 @@ pub(crate) fn views_gone_batch(ranges: &[(usize, usize)]) {
                     OBSERVED.clear(page / K64);
                 }
                 let before = pages.len();
-                pages.retain(|&shown| shown != page);
+                pages.remove(page);
                 let after = pages.len();
                 if after == 0 {
                     let observed = *entry.version.get_mut() != 0;
@@ -460,7 +558,7 @@ pub(crate) fn views_gone(at: usize, len: usize) {
                     OBSERVED.clear(page / K64);
                 }
                 let before = pages.len();
-                pages.retain(|&shown| shown != page);
+                pages.remove(page);
                 let after = pages.len();
                 if after == 0 {
                     let observed = *entry.version.get_mut() != 0;
@@ -746,7 +844,7 @@ pub(crate) fn texture_stamp(start: usize, end: usize) -> Option<(u64, bool)> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(key);
-            for &base in &p.shown {
+            for base in p.shown.iter() {
                 OBSERVED.set(base / K64);
             }
             let first = next_version();
@@ -757,7 +855,7 @@ pub(crate) fn texture_stamp(start: usize, end: usize) -> Option<(u64, bool)> {
         }
         version = version.max(seen);
         sealed &= p.shown.len() <= crate::watch::MANY_VIEWS
-            && p.shown.iter().all(|at| crate::watch::guarded(*at, *at + 1));
+            && p.shown.iter().all(|at| crate::watch::guarded(at, at + 1));
     });
     (covered == end - start).then_some((version, sealed))
 }
@@ -777,7 +875,7 @@ fn note_change(
         *version = next_version();
     }
     p.version.fetch_max(*version, AcqRel);
-    for &base in &p.shown {
+    for base in p.shown.iter() {
         if crate::descriptor::host::may_hold_texture(base + a, base + b) {
             notices.push(((base + a) as u64, (base + b) as u64));
         }
@@ -831,7 +929,7 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
             if (2..=crate::watch::MANY_VIEWS).contains(&shown.len()) {
                 out.push((
                     page,
-                    shown.iter().copied().filter(|&at| at != page).collect(),
+                    shown.iter().filter(|&at| at != page).collect(),
                 ));
             }
         }
@@ -870,7 +968,7 @@ pub(crate) fn pages_of(page: usize) -> Vec<usize> {
     }
     v.pages
         .get(&(section, offset + within as u64))
-        .map(|p| p.shown.clone())
+        .map(|p| p.shown.to_vec())
         .unwrap_or_default()
 }
 
@@ -879,7 +977,7 @@ pub fn page_shown_at(section: usize, offset: u64) -> Vec<usize> {
     views()
         .pages
         .get(&(section, offset))
-        .map(|p| p.shown.clone())
+        .map(|p| p.shown.to_vec())
         .unwrap_or_default()
 }
 
@@ -898,7 +996,7 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
         if let Some(shown) = v.pages.get(&(section, at)).map(|p| &p.shown)
             && shown.len() <= crate::watch::MANY_VIEWS
         {
-            pages.extend(shown.iter().copied());
+            pages.extend(shown.iter());
         }
         match at.checked_add(K64 as u64) {
             Some(next) => at = next,
@@ -998,5 +1096,56 @@ pub(crate) mod tests {
         assert_eq!(runs(0, 2 * K64), vec![(at, K64)]);
         super::views_gone(at, 8 * K64);
         assert_eq!(shown(0, 8 * K64), None);
+    }
+
+    #[test]
+    fn shown_pages_promotes_and_removes_in_o1_without_losing_entries() {
+        let mut s = super::ShownPages::default();
+        assert_eq!(s.len(), 0);
+        for i in 0..64usize {
+            s.insert(0x1000_0000 + i * 0x1_0000);
+        }
+        s.insert(0x1000_0000);
+        assert_eq!(s.len(), 64);
+        assert!(matches!(s, super::ShownPages::Many(_)));
+        for i in (0..64usize).step_by(2) {
+            s.remove(0x1000_0000 + i * 0x1_0000);
+        }
+        assert_eq!(s.len(), 32);
+        let mut left = s.to_vec();
+        left.sort_unstable();
+        let expected: Vec<usize> = (1..64usize)
+            .step_by(2)
+            .map(|i| 0x1000_0000 + i * 0x1_0000)
+            .collect();
+        assert_eq!(left, expected);
+    }
+
+    #[test]
+    fn views_insert_batch_dedups_and_skips_above_many_views() {
+        const K64: usize = 64 << 10;
+        let sec = 0xdead_beef_usize;
+        let base = 0x7ff2_0000_0000_usize;
+        let batch: Vec<(usize, usize, usize, u64)> = (0..4)
+            .map(|i| (base + i * K64, K64, sec, 0))
+            .collect();
+        let notify = super::views_insert_batch(&batch);
+        assert_eq!(notify, vec![(sec, 0, K64)]);
+        let extra = crate::watch::MANY_VIEWS + 4;
+        let batch2: Vec<(usize, usize, usize, u64)> = (4..4 + extra)
+            .map(|i| (base + i * K64, K64, sec, 0))
+            .collect();
+        let _ = super::views_insert_batch(&batch2);
+        let batch3: Vec<(usize, usize, usize, u64)> = (4 + extra..8 + extra)
+            .map(|i| (base + i * K64, K64, sec, 0))
+            .collect();
+        let notify3 = super::views_insert_batch(&batch3);
+        assert!(notify3.is_empty());
+        assert_eq!(super::page_shown_at(sec, 0).len(), 8 + extra);
+        let ranges: Vec<(usize, usize)> = (0..8 + extra)
+            .map(|i| (base + i * K64, K64))
+            .collect();
+        super::views_gone_batch(&ranges);
+        assert!(super::page_shown_at(sec, 0).is_empty());
     }
 }

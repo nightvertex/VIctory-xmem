@@ -10,6 +10,9 @@ game_dir = 'D:\victory-data\game'
 # PC FSR 4.1.2 upscaler for -Fsr.   env: VICTORY_FIDELITYFX_DIR
 # fidelityfx_dir = 'D:\victory-data\fidelityfx-4.1.2'
 
+# Intel XeSS Super Resolution (libxess.dll).   env: VICTORY_XESS_DIR
+# xess_dir = 'D:\victory-data\xess'
+
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 

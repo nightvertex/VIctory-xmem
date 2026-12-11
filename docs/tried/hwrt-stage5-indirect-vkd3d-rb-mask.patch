@@ -1,0 +1,587 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 82514f78..fc46c5fe 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -6747,9 +6747,9 @@ impl State {
+             Some(p) => list.ran_stages(p.run_stages, p.uav_stages),
+             None => list.ran(crate::waits::DRAWS),
+         }
+-        if !self.targets.is_empty() || (self.depth != 0 && self.depth_state != DEPTH_READ) {
+-            list.ran_rb();
+-        }
++        let rb_mask = u8::from(!self.targets.is_empty())
++            | (u8::from(self.depth != 0 && self.depth_state != DEPTH_READ) << 1);
++        list.ran_rb_mask(rb_mask);
+         #[cfg(feature = "diagnostics")]
+         self.follow(list, false, "after");
+         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index f9ebe108..e03e8b07 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1635,10 +1635,10 @@ pub(crate) struct HostList {
+     /// barriers so an intervening `BUFFER`-only barrier never suppresses a later
+     /// `TEXTURE`/`GLOBAL` barrier from marking `l2_wb_pending` for non-coherent RBs.
+     tex_dirty: std::sync::atomic::AtomicU32,
+-    /// Whether CB/DB (`RENDER_TARGET` / `DEPTH_STENCIL`) writes may be unflushed
+-    /// on this list since the last `RB_BEFORE` flush (initialized true at reset
+-    /// since an earlier list on the queue may have rendered to an attachment).
+-    rb_dirty: std::sync::atomic::AtomicBool,
++    /// Bitmask of CB (`1`) / DB (`2`) writes that may be unflushed on this
++    /// list since the last matching `RT_BEFORE`/`DS_BEFORE` flush (initialized
++    /// to `3` at reset since an earlier list on the queue may have rendered).
++    rb_dirty: std::sync::atomic::AtomicU8,
+     /// Whether this list recorded any copy/resolve/clear/twin/upload since reset.
+     had_copies: std::sync::atomic::AtomicBool,
+     /// Whether this list recorded a renderable texture copy/resolve/twin copy since reset.
+@@ -4933,7 +4933,7 @@ impl Host {
+                     crate::waits::ALL_WORK,
+                     crate::waits::SHADERS,
+                 )),
+-                rb_dirty: std::sync::atomic::AtomicBool::new(true),
++                rb_dirty: std::sync::atomic::AtomicU8::new(3),
+                 had_copies: std::sync::atomic::AtomicBool::new(false),
+                 had_rb_copies: std::sync::atomic::AtomicBool::new(false),
+                 had_draws: std::sync::atomic::AtomicBool::new(false),
+@@ -6189,7 +6189,7 @@ impl HostList {
+             pack_consumers(crate::waits::ALL_WORK, crate::waits::SHADERS),
+             Ordering::Relaxed,
+         );
+-        self.rb_dirty.store(true, Ordering::Relaxed);
++        self.rb_dirty.store(3, Ordering::Relaxed);
+         self.had_copies.store(false, Ordering::Relaxed);
+         self.had_rb_copies.store(false, Ordering::Relaxed);
+         self.had_draws.store(false, Ordering::Relaxed);
+@@ -6268,6 +6268,9 @@ impl HostList {
+     /// dirty caches).
+     pub(crate) fn ran(&self, stages: u8) {
+         self.ran_stages(stages, stages);
++        if stages & crate::waits::DRAWS_PIXEL != 0 {
++            self.rb_dirty.store(3, Ordering::Relaxed);
++        }
+     }
+ 
+     /// Stages that executed (`ran`) vs stages that may have written UAV caches
+@@ -6291,9 +6294,6 @@ impl HostList {
+         if (ran | dirty) & crate::waits::DRAWS != 0 {
+             self.had_draws.store(true, Ordering::Relaxed);
+         }
+-        if (ran | dirty) & crate::waits::DRAWS_PIXEL != 0 {
+-            self.rb_dirty.store(true, Ordering::Relaxed);
+-        }
+     }
+ 
+     /// Records a pure buffer or non-renderable texture copy (never writes CB/DB).
+@@ -6304,19 +6304,29 @@ impl HostList {
+         self.had_copies.store(true, Ordering::Relaxed);
+     }
+ 
+-    /// Marks that CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes ran on this list.
+-    pub(crate) fn ran_rb(&self) {
+-        self.rb_dirty.store(true, Ordering::Relaxed);
++    /// Marks that color CB (`1`) and/or depth DB (`2`) writes ran on this list.
++    pub(crate) fn ran_rb_mask(&self, mask: u8) {
++        if mask != 0 {
++            self.rb_dirty.fetch_or(mask, Ordering::Relaxed);
++        }
+     }
+ 
+-    /// Whether CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes may be unflushed.
+-    pub(crate) fn rb_dirty(&self) -> bool {
++    /// Bitmask of CB (`1`) / DB (`2`) writes that may be unflushed.
++    pub(crate) fn rb_dirty_mask(&self) -> u8 {
+         self.rb_dirty.load(Ordering::Relaxed)
+     }
+ 
+-    /// A `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` memory barrier flushed CB/DB writes.
+-    pub(crate) fn waited_rb(&self) {
+-        self.rb_dirty.store(false, Ordering::Relaxed);
++    /// Whether any CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes may be unflushed.
++    #[cfg_attr(not(test), allow(dead_code))]
++    pub(crate) fn rb_dirty(&self) -> bool {
++        self.rb_dirty.load(Ordering::Relaxed) != 0
++    }
++
++    /// Clears flushed CB (`1`) and/or DB (`2`) dirty bits.
++    pub(crate) fn waited_rb_mask(&self, mask: u8) {
++        if mask != 0 {
++            self.rb_dirty.fetch_and(!mask, Ordering::Relaxed);
++        }
+     }
+ 
+     /// Host-owned compute pass that writes only buffers (never storage render
+@@ -6364,7 +6374,7 @@ impl HostList {
+         self.ran.store(0, Ordering::Relaxed);
+         self.dirty.store(0, Ordering::Relaxed);
+         self.tex_dirty.store(0, Ordering::Relaxed);
+-        self.rb_dirty.store(false, Ordering::Relaxed);
++        self.rb_dirty.store(0, Ordering::Relaxed);
+     }
+ 
+     /// `(ran, dirty)` stage masks since the last wait covering any stage in `consumers`.
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index e8ead625..dcbaad08 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1873,7 +1873,8 @@ extern "system" fn clear_rtv(
+             }
+             list.list.ClearRenderTargetView(rtv, color, rects);
+         }
+-        list.ran(crate::waits::DRAWS_PIXEL);
++        list.ran_stages(crate::waits::DRAWS_PIXEL, 0);
++        list.ran_rb_mask(1);
+         // A clear writes the target too: the phone camera's photo may only be
+         // cleared before a copy or a draw, and its pixels must reach title
+         // memory all the same.
+@@ -1932,7 +1933,8 @@ extern "system" fn clear_dsv(
+                 rects,
+             )
+         };
+-        list.ran(crate::waits::DRAWS_PIXEL);
++        list.ran_stages(crate::waits::DRAWS_PIXEL, 0);
++        list.ran_rb_mask(2);
+     }
+     #[cfg(not(windows))]
+     let _ = (this, handle, flags, depth, stencil, count, rects);
+@@ -2939,7 +2941,10 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
+                 let ask_writes = asked.writes();
+                 let need_mem = ask_writes & eff_dirty;
+                 let need_war = ask_war & ran;
+-                let flush_rb = asked.rb_before() && list.rb_dirty();
++                let rb_dirty = list.rb_dirty_mask();
++                let flush_rt = asked.rt_before() && (rb_dirty & 1 != 0);
++                let flush_ds = asked.ds_before() && (rb_dirty & 2 != 0);
++                let flush_rb = flush_rt || flush_ds;
+                 let need_copy_mem = asked.copy_before_write();
+                 let need_copy_war = asked.copy_before() && !need_copy_mem;
+                 let need_clear_uav = asked.clear_uav_before();
+@@ -2992,7 +2997,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
+                         after,
+                         asked.after_writes(),
+                         asked,
+-                        flush_rb,
++                        flush_rt,
++                        flush_ds,
+                         need_indirect_before,
+                     );
+                     if buf_only && !flush_rb && !asked.rb_after() {
+@@ -3006,9 +3012,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
+                         if after != 0 {
+                             list.waited_mem_for(stages, after);
+                         }
+-                        if flush_rb && asked.rt_before() && asked.ds_before() {
+-                            list.waited_rb();
+-                        }
++                        let flushed_rb = u8::from(flush_rt) | (u8::from(flush_ds) << 1);
++                        list.waited_rb_mask(flushed_rb);
+                     }
+                 }
+             }
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index bab34ac1..59ed67ca 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -4974,24 +4974,36 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
+ /// target (or null/buffer -> conservative `true`). Non-renderable UAV textures
+ /// only ever go through GL2-coherent shader/transfer clients and never need
+ /// `tcc_rb_non_coherent` `WB_L2` flushes on `CmdBeginRendering`.
+-pub(crate) fn texture_may_be_renderable(this: This) -> bool {
++/// Bitmask of render-backend attachment kinds `this` may be bound as:
++/// bit 0 (`1`) = color `RENDER_TARGET`, bit 1 (`2`) = `DEPTH_STENCIL`.
++/// Returns `3` conservatively when `this` is null or a buffer, and `0` for
++/// non-renderable textures (e.g. pure compute UAV/SRV textures).
++pub(crate) fn texture_rb_mask(this: This) -> u8 {
+     if this.is_null() {
+-        return true;
++        return 3;
+     }
+     const ALLOW_RENDER_TARGET: u32 = 0x1;
+     const ALLOW_DEPTH_STENCIL: u32 = 0x2;
+     let d = &resource(this).desc;
+     if d.dimension == BUFFER {
+-        return true;
++        return 3;
+     }
+-    if d.flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
+-        return true;
++    let mut mask = 0u8;
++    if d.flags & ALLOW_RENDER_TARGET != 0 {
++        mask |= 1;
++    }
++    if d.flags & ALLOW_DEPTH_STENCIL != 0 {
++        mask |= 2;
+     }
+     #[cfg(windows)]
+     if is_depth_desc(d) {
+-        return true;
++        mask |= 2;
+     }
+-    false
++    mask
++}
++
++pub(crate) fn texture_may_be_renderable(this: This) -> bool {
++    texture_rb_mask(this) != 0
+ }
+ 
+ impl Resource {
+diff --git a/crates/victory-gpu/src/waits.rs b/crates/victory-gpu/src/waits.rs
+index 2c46399d..8b4764ad 100644
+--- a/crates/victory-gpu/src/waits.rs
++++ b/crates/victory-gpu/src/waits.rs
+@@ -139,24 +139,30 @@ impl Asked {
+                 let scope = unsafe { ptr.cast::<Scope>().read_unaligned() };
+                 #[cfg(all(windows, feature = "diagnostics"))]
+                 seen(group.kind, scope);
+-                let w = waited(group.kind, scope);
+-                asked |= w;
++                let mut w = waited(group.kind, scope);
+                 if w != 0 && group.kind != BUFFER {
+-                    let needs_rb_wb = if group.kind == TEXTURE {
++                    let rb = if group.kind == TEXTURE {
+                         #[cfg(windows)]
+                         const _: () =
+                             assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource) == 24);
+                         // SAFETY: `D3D12_TEXTURE_BARRIER` has stride 64 and `pResource` at offset 24.
+                         let res =
+                             unsafe { ptr.add(24).cast::<crate::object::This>().read_unaligned() };
+-                        crate::resource::texture_may_be_renderable(res)
++                        crate::resource::texture_rb_mask(res)
+                     } else {
+-                        true
++                        3
+                     };
+-                    if needs_rb_wb {
++                    if rb & 1 == 0 {
++                        w &= !(RT_BEFORE | RT_AFTER);
++                    }
++                    if rb & 2 == 0 {
++                        w &= !(DS_BEFORE | DS_AFTER);
++                    }
++                    if rb != 0 {
+                         asked |= NON_BUFFER;
+                     }
+                 }
++                asked |= w;
+                 if group.kind != TEXTURE && finals(scope) {
+                     asked |= FINAL;
+                 }
+@@ -587,7 +593,8 @@ pub(crate) fn after_barrier(
+     after: u8,
+     after_writes: bool,
+     asked: Asked,
+-    flush_rb: bool,
++    flush_rt: bool,
++    flush_ds: bool,
+     indirect_before: bool,
+ ) -> D3D12_GLOBAL_BARRIER {
+     let mut sync_before = sync_before_mask(before).0;
+@@ -609,15 +616,13 @@ pub(crate) fn after_barrier(
+         sync_before |= D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+         access_before |= D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+     }
+-    if flush_rb {
+-        if asked.rt_before() {
+-            sync_before |= D3D12_BARRIER_SYNC_RENDER_TARGET.0;
+-            access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0;
+-        }
+-        if asked.ds_before() {
+-            sync_before |= D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+-            access_before |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+-        }
++    if flush_rt && asked.rt_before() {
++        sync_before |= D3D12_BARRIER_SYNC_RENDER_TARGET.0;
++        access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0;
++    }
++    if flush_ds && asked.ds_before() {
++        sync_before |= D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
++        access_before |= D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+     }
+     let mut sync_after = if after != 0 {
+         sync_after_mask(after).0
+@@ -730,7 +735,9 @@ pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+ };
+ 
+ /// [`CLAMPED`] after a clamp pass that renewed the list's budget: later
+-/// passes, which charge it, wait for the renewal too.
++/// passes, which charge `budget` via `globallycoherent` GL2 atomics, wait for
++/// the renewal execution (`CS_PARTIAL_FLUSH`) without invalidating all CUs'
++/// L0/K$ shader caches.
+ #[cfg(windows)]
+ pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+     SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+@@ -738,9 +745,7 @@ pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+         D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+     ),
+     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+-    AccessAfter: D3D12_BARRIER_ACCESS(
+-        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+-    ),
++    AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+ };
+ 
+ /// Compute-only UAV visibility barrier: flushes prior compute UAV stores to L2
+@@ -1246,24 +1251,24 @@ mod tests {
+ 
+         #[cfg(windows)]
+         {
+-            let b = after_barrier(0, SHADERS, true, rt_to_uav, true, false);
++            let b = after_barrier(0, SHADERS, true, rt_to_uav, true, false, false);
+             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_RENDER_TARGET));
+             assert!(!b.SyncBefore.contains(D3D12_BARRIER_SYNC_DEPTH_STENCIL));
+             assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_RENDER_TARGET));
+             assert!(!b.AccessBefore.contains(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE));
+ 
+-            let b = after_barrier(SHADERS, uav_to_rt.after_stages(), uav_to_rt.after_writes(), uav_to_rt, false, false);
++            let b = after_barrier(SHADERS, uav_to_rt.after_stages(), uav_to_rt.after_writes(), uav_to_rt, false, false, false);
+             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_RENDER_TARGET));
+             assert!(!b.SyncAfter.contains(D3D12_BARRIER_SYNC_DEPTH_STENCIL));
+             assert!(!b.SyncAfter.contains(D3D12_BARRIER_SYNC_ALL_SHADING));
+             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_RENDER_TARGET));
+ 
+-            let b = after_barrier(SHADERS, finals.after_stages(), finals.after_writes(), finals, false, false);
++            let b = after_barrier(SHADERS, finals.after_stages(), finals.after_writes(), finals, false, false, false);
+             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+             assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+             assert!(!b.SyncAfter.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
+ 
+-            let b = after_barrier(COMPUTE, uav_to_copy_src.after_stages(), false, uav_to_copy_src, false, false);
++            let b = after_barrier(COMPUTE, uav_to_copy_src.after_stages(), false, uav_to_copy_src, false, false, false);
+             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+             assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE);
+ 
+@@ -1272,11 +1277,11 @@ mod tests {
+             let b_with_cnt = after_war_barrier(COMPUTE | DRAWS_NON_PIXEL, SHADERS, ind_war, true);
+             assert!(b_with_cnt.SyncBefore.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
+ 
+-            let b = after_barrier(0, SHADERS, false, buf_copy, false, false);
++            let b = after_barrier(0, SHADERS, false, buf_copy, false, false, false);
+             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_COPY));
+             assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_COPY_DEST));
+ 
+-            let b = after_barrier(COMPUTE, COMPUTE, true, clear_uav, false, false);
++            let b = after_barrier(COMPUTE, COMPUTE, true, clear_uav, false, false, false);
+             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
+             assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+ 
+@@ -1286,14 +1291,14 @@ mod tests {
+             let b = after_war_barrier(SHADERS, srv_to_copy.after_stages(), srv_to_copy, false);
+             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+ 
+-            let b = after_barrier(COMPUTE, to_all.after_stages(), to_all.after_writes(), to_all, false, false);
++            let b = after_barrier(COMPUTE, to_all.after_stages(), to_all.after_writes(), to_all, false, false, false);
+             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_INDEX_INPUT));
+             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDEX_BUFFER));
+             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));
+             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_SOURCE));
+             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_DEST));
+ 
+-            let b = after_barrier(SHADERS, release.after_stages(), release.after_writes(), release, false, false);
++            let b = after_barrier(SHADERS, release.after_stages(), release.after_writes(), release, false, false, false);
+             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_INDEX_INPUT));
+             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDEX_BUFFER));
+             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));
+diff --git a/patches/vkd3d.patch b/patches/vkd3d.patch
+index 3a6abf8c..a6a83bf4 100644
+--- a/patches/vkd3d.patch
++++ b/patches/vkd3d.patch
+@@ -98,7 +98,7 @@ index 8894a6e..27f4aa3 100644
+  
+  static bool convert_copy_mode(
+ diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+-index 2fa163c..f3ac3c7 100644
++index 2fa163c..2297202 100644
+ --- a/libs/vkd3d/command.c
+ +++ b/libs/vkd3d/command.c
+ @@ -44,11 +44,14 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
+@@ -316,7 +316,56 @@ index 2fa163c..f3ac3c7 100644
+                          d3d12_device_supports_ray_tracing_tier_1_0(device))
+                  {
+                      /* Vertex / index / transform buffer inputs are NON_PIXEL_SHADER_RESOURCES in DXR.
+-@@ -13525,6 +13615,7 @@ static void vk_image_memory_barrier_for_transition(
++@@ -9006,6 +9096,28 @@ static void d3d12_command_list_check_index_buffer_strip_cut_value(struct d3d12_c
++     }
++ }
++ 
+++static void d3d12_command_list_emit_pre_indirect_compute_barrier(struct d3d12_command_list *list,
+++        VkCommandBuffer vk_cmd_buffer, VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
+++{
+++    const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
+++    VkMemoryBarrier2 vk_barrier;
+++    VkDependencyInfo dep_info;
+++
+++    memset(&vk_barrier, 0, sizeof(vk_barrier));
+++    vk_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+++    vk_barrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+++    vk_barrier.srcAccessMask = 0;
+++    vk_barrier.dstStageMask = dst_stage;
+++    vk_barrier.dstAccessMask = dst_access;
+++
+++    memset(&dep_info, 0, sizeof(dep_info));
+++    dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+++    dep_info.memoryBarrierCount = 1;
+++    dep_info.pMemoryBarriers = &vk_barrier;
+++
+++    VK_CALL(vkCmdPipelineBarrier2(vk_cmd_buffer, &dep_info));
+++}
+++
++ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_command_list *list,
++         VkDeviceAddress indirect_args, uint32_t stride, uint32_t max_commands,
++         VkDeviceAddress count_arg,
++@@ -9047,6 +9159,9 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
++     args.stride_words = stride / sizeof(uint32_t);
++     args.max_commands = max_commands;
++ 
+++    d3d12_command_list_emit_pre_indirect_compute_barrier(list, vk_patch_cmd_buffer,
+++            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+++
++     VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++             pipeline_info.vk_pipeline));
++     d3d12_command_list_meta_push_data(list, vk_patch_cmd_buffer,
++@@ -9107,6 +9222,9 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
++     args.src_arg_va = indirect_args;
++     args.args = *direct_args;
++ 
+++    d3d12_command_list_emit_pre_indirect_compute_barrier(list, vk_patch_cmd_buffer,
+++            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+++
++     VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
++             pipeline_info.vk_pipeline));
++     d3d12_command_list_meta_push_data(list, vk_patch_cmd_buffer,
++@@ -13525,6 +13643,7 @@ static void vk_image_memory_barrier_for_transition(
+  static void d3d12_command_list_barrier_batch_init(struct d3d12_command_list_barrier_batch *batch)
+  {
+      batch->image_barrier_count = 0;
+@@ -324,7 +373,7 @@ index 2fa163c..f3ac3c7 100644
+  
+      memset(&batch->vk_memory_barrier, 0, sizeof(batch->vk_memory_barrier));
+      batch->vk_memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+-@@ -13540,6 +13631,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
++@@ -13540,6 +13659,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+      dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+      dep_info.imageMemoryBarrierCount = batch->image_barrier_count;
+      dep_info.pImageMemoryBarriers = batch->vk_image_barriers;
+@@ -333,7 +382,7 @@ index 2fa163c..f3ac3c7 100644
+  
+      if (batch->vk_memory_barrier.srcStageMask || batch->vk_memory_barrier.dstStageMask)
+      {
+-@@ -13561,7 +13654,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
++@@ -13561,7 +13682,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+  #endif
+      }
+  
+@@ -342,7 +391,7 @@ index 2fa163c..f3ac3c7 100644
+      {
+          d3d12_command_list_check_end_of_command_list_cleanup(list);
+  
+-@@ -13573,6 +13666,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
++@@ -13573,6 +13694,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+          batch->vk_memory_barrier.dstAccessMask = 0;
+  
+          batch->image_barrier_count = 0;
+@@ -350,7 +399,7 @@ index 2fa163c..f3ac3c7 100644
+      }
+  }
+  
+-@@ -13694,6 +13788,54 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
++@@ -13694,6 +13816,54 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
+      batch->vk_image_barriers[batch->image_barrier_count++] = *image_barrier;
+  }
+  
+@@ -405,7 +454,7 @@ index 2fa163c..f3ac3c7 100644
+  static void d3d12_command_list_barrier_batch_add_global_transition(
+          struct d3d12_command_list *list,
+          struct d3d12_command_list_barrier_batch *batch,
+-@@ -13712,27 +13854,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
++@@ -13712,27 +13882,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
+      /* If we're going to do transfer barriers and we have
+       * pending copies in flight which need to be synchronized,
+       * we should just resolve that while we're at it. */
+@@ -476,7 +525,7 @@ index 2fa163c..f3ac3c7 100644
+              list->transfer_batch.shader_resource_execution_stages_are_idle |= list->transfer_batch.write_after_read_hazard_stages;
+              list->transfer_batch.write_after_read_hazard_stages = 0;
+          }
+-@@ -14016,6 +14192,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
++@@ -14016,6 +14220,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
+              return false;
+          if (barrier->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
+              return false;
+@@ -490,7 +539,7 @@ index 2fa163c..f3ac3c7 100644
+  
+          if (barrier->Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
+              (barrier->Transition.StateAfter & states) == barrier->Transition.StateAfter)
+-@@ -14239,7 +14422,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
++@@ -14239,7 +14450,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+                      if (transition->StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                          d3d12_command_list_consume_clear_uav_barrier_batch(list, &batch, preserve_resource, NULL);
+  
+@@ -500,7 +549,7 @@ index 2fa163c..f3ac3c7 100644
+                              transition_src_stage_mask, transition_src_access,
+                              transition_dst_stage_mask, transition_dst_access);
+                  }
+-@@ -14283,15 +14467,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
++@@ -14283,15 +14495,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+  
+                  assert(state_mask);
+  
+@@ -542,7 +591,59 @@ index 2fa163c..f3ac3c7 100644
+  
+                  /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
+                   * Don't need to add more dstStages since it's already done by the commands above anyway. */
+-@@ -22792,13 +22993,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
++@@ -18648,6 +18877,8 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
++         {
++             /* This is called in a controlled state where we're not inside a render pass. */
++             assert(!(list->rendering_info.state_flags & VKD3D_RENDERING_ACTIVE));
+++            d3d12_command_list_emit_pre_indirect_compute_barrier(list, list->cmd.vk_command_buffer,
+++                    VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT, VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
++             VK_CALL(vkCmdPreprocessGeneratedCommandsEXT(list->cmd.vk_command_buffer,
++                    &generated_ext, list->cmd.vk_command_buffer));
++             return;
++@@ -18655,6 +18886,8 @@ static void d3d12_command_list_execute_indirect_state_template_dgc(
++ 
++         d3d12_command_allocator_allocate_init_post_indirect_command_buffer(list->allocator, list);
++ 
+++        d3d12_command_list_emit_pre_indirect_compute_barrier(list, list->cmd.vk_post_indirect_barrier_commands,
+++                VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT, VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT);
++         VK_CALL(vkCmdPreprocessGeneratedCommandsEXT(list->cmd.vk_post_indirect_barrier_commands,
++                 &generated_ext, list->cmd.vk_command_buffer));
++ 
++@@ -22508,10 +22741,11 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
++ 
++     if (sync & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT) /* PREDICATION is alias for EXECUTE_INDIRECT */
++     {
++-        stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
++-        /* We might use explicit preprocess. */
++-        if (list->device->device_info.device_generated_commands_features.deviceGeneratedCommands)
++-            stages |= VK_PIPELINE_STAGE_2_COMMAND_PREPROCESS_BIT_EXT;
+++        /* Compute-based indirect patching (multi-dispatch count, fallback predication)
+++         * and explicit DGC preprocess emit their own targeted pre-dispatch cache
+++         * invalidation barrier right before dispatching, so plain indirect barriers
+++         * stay on DRAW_INDIRECT without invalidating CU L0/K$ caches. */
+++        stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
++     }
++ 
++     if (sync & D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE)
++@@ -22564,13 +22798,10 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
++     }
++     if (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)
++     {
++-        /* Add SHADER_READ_BIT here since we might read the indirect buffer in compute for
++-         * patching reasons. */
++-        vk_access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT;
++-
++-        /* We might use preprocessing. */
++-        if (list->device->device_info.device_generated_commands_features.deviceGeneratedCommands)
++-            vk_access |= VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+++        /* Rare compute-patched indirect paths emit their own pre-dispatch
+++         * SHADER_READ / COMMAND_PREPROCESS_READ invalidation; normal indirect
+++         * draws/dispatches are read directly by CP through GL2. */
+++        vk_access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
++     }
++ 
++     if (access & D3D12_BARRIER_ACCESS_COPY_DEST)
++@@ -22792,13 +23023,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
+  static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
+          struct d3d12_command_list_barrier_batch *batch, const D3D12_BUFFER_BARRIER *barrier)
+  {

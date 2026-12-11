@@ -16,6 +16,31 @@ class CrashHardwareTests(unittest.TestCase):
                 self.assertTrue(gpu.is_integrated)
                 self.assertIs(gpu.arch, GpuArch.RDNA3)
 
+    def test_phoenix_ids_and_generic_driver_name(self):
+        for device_id in ("0x15bf", "0x15c8"):
+            with self.subTest(device_id=device_id):
+                self.assertIs(classify_amd_arch(device_id, "AMD Radeon Graphics"), GpuArch.RDNA3)
+                gpu = select_primary_gpu(
+                    [DrmCardInfo("card0", "0x1002", device_id)],
+                    vulkan_names={("0x1002", device_id): "AMD Radeon Graphics"},
+                )
+                self.assertTrue(gpu.is_integrated)
+                self.assertIs(gpu.arch, GpuArch.RDNA3)
+                fallback = select_primary_gpu(
+                    [], vulkan_names={("0x1002", device_id): "AMD Radeon Graphics"},
+                )
+                self.assertTrue(fallback.is_integrated)
+                self.assertIs(fallback.arch, GpuArch.RDNA3)
+
+    def test_phoenix_remains_integrated_when_discrete_card_exists(self):
+        cards = [
+            DrmCardInfo("card0", "0x1002", "0x15bf", 16 * 1024**3),
+            DrmCardInfo("card1", "0x1002", "0x7480", 8 * 1024**3),
+        ]
+        gpu = select_primary_gpu(cards)
+        self.assertEqual(gpu.device_id, "0x7480")
+        self.assertFalse(gpu.is_integrated)
+
     def test_model_fallback(self):
         for model in ("AMD Radeon 890M", "AMD Radeon 8060S", "Strix Halo"):
             with self.subTest(model=model):

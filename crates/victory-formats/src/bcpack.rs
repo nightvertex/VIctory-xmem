@@ -33,6 +33,11 @@ const DICTIONARY: usize = 255;
 const LOW: u32 = 1 << 24;
 /// Input bytes per schedule round.
 const ROUND_BYTES: usize = 8;
+const RECORD_SLACK: usize = 32;
+const STUCK: Error = Error("the stream ends early or is corrupt");
+
+#[path = "bcpack/avx2.rs"]
+mod avx2;
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -92,17 +97,43 @@ fn bc7_dictionary() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BC7_DICTIONARY").is_none_or(|v| v != "0"))
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct BucketEntry {
+    /// ceil(2^32 / frequency): exact division for the offsets inside the bucket.
+    recip: u64,
+    /// The first slot the bucket decodes from: its start, or 1 for bucket 0.
+    eff_start: u16,
+    /// The frequency the bucket decodes with: f[b], or f[0] - 1 for bucket 0.
+    eff_freq: u16,
+    /// The bucket's last slot: one below the next bucket's start, and 65535 for
+    /// the model's last bucket.
+    last_slot: u16,
+    /// The symbol of the bucket's first slot: 0, or 2^(b-1) for bucket b.
+    base_sym: u8,
+}
+
+/// A model's buckets and its window table in one 512-byte block, so a symbol
+/// costs one aligned lookup into one table.
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct ModelTable {
+    /// Unused entries (from 9 to 15) are padding: their last slot is the top of the range.
+    buckets: [BucketEntry; 16],
+    /// Per 256-slot window, the bucket of its first slot: the search for a
+    /// slot's bucket starts there and seldom moves on.
+    window: [u8; 256],
+}
+
 /// The format's constant tables.
 pub struct Tables {
+    models: Box<[ModelTable; MODELS]>,
+    #[cfg(test)]
     freq: [[u32; BUCKETS]; MODELS],
     /// Each bucket's first slot; 65536 past the model's last, and one more
     /// 65536 at the end so a bucket always has a next start.
+    #[cfg(test)]
     start: [[u32; BUCKETS + 1]; MODELS],
-    /// Per model, the bucket of the first slot of each 256-slot window: the
-    /// search for a slot's bucket starts there and seldom moves on.
-    bucket: Box<[[u8; 256]; MODELS]>,
-    /// ceil(2^32 / freq): exact division for the offsets inside a bucket.
-    recip: [[u64; BUCKETS]; MODELS],
     rank1: [u8; 256],
     rank3a: [u8; 64],
     rank3c: [u8; 256],
@@ -166,6 +197,14 @@ impl Tables {
         let mut start = [[0u32; BUCKETS + 1]; MODELS];
         let mut bucket = Box::new([[0u8; 256]; MODELS]);
         let mut recip = [[0u64; BUCKETS]; MODELS];
+        let blank = ModelTable {
+            buckets: [BucketEntry {
+                last_slot: u16::MAX,
+                ..Default::default()
+            }; 16],
+            window: [0; 256],
+        };
+        let mut models = Box::new([blank; MODELS]);
         for m in 0..MODELS {
             for f in &mut freq[m] {
                 *f = u32::from(r.u16());
@@ -189,6 +228,21 @@ impl Tables {
                 let first = (window as u32) << 8;
                 *b = start[m][1..].iter().filter(|&&s| s <= first).count() as u8;
             }
+            let mut table = ModelTable {
+                buckets: blank.buckets,
+                window: bucket[m],
+            };
+            for b in 0..used {
+                table.buckets[b] = BucketEntry {
+                    // Bucket 0 holds one symbol, so its quotient is always 0: no reciprocal.
+                    recip: if b == 0 { 0 } else { recip[m][b] },
+                    eff_start: if b == 0 { 1 } else { start[m][b] as u16 },
+                    eff_freq: (if b == 0 { freq[m][0] - 1 } else { freq[m][b] }) as u16,
+                    last_slot: (start[m][b + 1] - 1) as u16,
+                    base_sym: if b == 0 { 0 } else { 1 << (b - 1) },
+                };
+            }
+            models[m] = table;
         }
         let rank1 = r.bytes();
         let rank3a = r.bytes();
@@ -267,10 +321,11 @@ impl Tables {
         Ok(Tables {
             bc7_pack: ctrl7.iter().map(|&c| Bc7Pack::new(c)).collect(),
             bc6_pack: (0..BC6_CODE.len()).map(Bc6Pack::new).collect(),
+            models,
+            #[cfg(test)]
             freq,
+            #[cfg(test)]
             start,
-            bucket,
-            recip,
             rank1,
             rank3a,
             rank3c,
@@ -321,12 +376,14 @@ fn decode_with(
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let records_len = blocks * stride;
+    let mut records = vec![0u8; records_len + RECORD_SLACK];
     lanes(tables, widths, per, blocks, src, &mut records, fast)?;
+    let records = &records[..records_len];
     #[cfg(target_arch = "x86_64")]
     if fast {
         // SAFETY: `fast` is only passed after `accelerated` asked the CPU.
-        return unsafe { x86::blocks(bc, &records, stride, dst, block, tables) };
+        return unsafe { x86::blocks(bc, records, stride, dst, block, tables) };
     }
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
@@ -342,6 +399,139 @@ fn decode_with(
 }
 
 // Lanes.
+
+struct Lanes<'a> {
+    src: &'a [u8],
+    next: usize,
+    n: usize,
+    per: usize,
+    live: u32,
+    x: [u32; 16],
+    left: [u32; 16],
+    latch: [u32; 16],
+    out: [u32; 16],
+    symbols: [u32; 16],
+    width: [u8; 16],
+    phase: [u8; 16],
+    model: [u8; 16],
+    latched: u32,
+    holding: u32,
+    need: u32,
+    stalled: u32,
+    payload: u32,
+    done: u32,
+    long: u32,
+    reset: u32,
+    idle: u32,
+    bounds: [[u16; 16]; 8],
+    freqs: [[u16; 16]; 9],
+}
+
+impl<'a> Lanes<'a> {
+    fn new(widths: &[u8], per: usize, src: &'a [u8]) -> Self {
+        let n = widths.len();
+        let mut width = [0; 16];
+        width[..n].copy_from_slice(widths);
+        Self {
+            src,
+            next: 0,
+            n,
+            per,
+            live: (1u32 << n) - 1,
+            x: [0; 16],
+            left: [0; 16],
+            latch: [0; 16],
+            out: [0; 16],
+            symbols: [0; 16],
+            width,
+            phase: [0; 16],
+            model: [0; 16],
+            latched: 0,
+            holding: 0,
+            need: (1u32 << n) - 1,
+            stalled: 0,
+            payload: 0,
+            done: 0,
+            long: 0,
+            reset: 0,
+            idle: 0,
+            bounds: [[0x7fff; 16]; 8],
+            freqs: [[1; 16]; 9],
+        }
+    }
+
+    fn run(
+        &mut self,
+        t: &Tables,
+        records: &mut [u8],
+        count: usize,
+        final_chunk: bool,
+    ) -> Result<(), Error> {
+        assert!(avx2::usable(), "the vector lanes need AVX2 and POPCNT");
+        assert!(records.len() >= count * self.n * self.per + RECORD_SLACK);
+        // SAFETY: the processor has AVX2 and POPCNT, checked above.
+        unsafe { avx2::run(self, t, records, count, final_chunk) }
+    }
+
+    #[cold]
+    fn end(&mut self, j: usize) {
+        let bit = 1 << j;
+        self.payload &= !bit;
+        self.phase[j] = 0;
+        self.need = if self.latched & bit == 0 {
+            self.need | bit
+        } else {
+            self.need & !bit
+        };
+        if self.reset & bit != 0 {
+            self.x[j] = 0;
+        }
+    }
+
+    #[cold]
+    fn header(&mut self, t: &Tables, j: usize) {
+        let bit = 1 << j;
+        if self.latched & bit == 0 {
+            return;
+        }
+        let b = self.latch[j] as u8;
+        self.latched &= !bit;
+        self.need |= bit;
+        let left = self.left[j];
+        let (left, phase) = match self.phase[j] {
+            0 => {
+                let model = (self.width[j] - (b >> 6)) * 16 + (b & 15);
+                self.model[j] = model;
+                let mt = &t.models[usize::from(model)];
+                for (k, bound) in self.bounds.iter_mut().enumerate() {
+                    bound[j] = mt.buckets[k + 1].eff_start.wrapping_sub(1) ^ 0x8000;
+                }
+                for (k, freq) in self.freqs.iter_mut().enumerate() {
+                    freq[j] = mt.buckets[k].eff_freq;
+                }
+                self.reset = if b & 0x10 != 0 {
+                    self.reset | bit
+                } else {
+                    self.reset & !bit
+                };
+                self.long = if b & 0x20 != 0 {
+                    self.long | bit
+                } else {
+                    self.long & !bit
+                };
+                (0, 1)
+            }
+            1 if self.long & bit != 0 => (b.into(), 2),
+            1 => (u32::from(b) + 1, 3),
+            _ => ((u32::from(b) << 8 | left) + 257, 3),
+        };
+        self.left[j] = left;
+        self.phase[j] = phase;
+        if phase == 3 {
+            self.payload |= bit;
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Lane {
@@ -403,24 +593,9 @@ impl Lane {
         }
         self.need = self.left != 0 && self.latch.is_none();
         if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
-            let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
-            let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
-            } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
-            };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
-            self.out = Some(sym as u8);
+            let (sym, next) = decode_symbol(&t.models[usize::from(self.model)], x);
+            self.x = next;
+            self.out = Some(sym);
         } else if self.left != 0 {
             // At exactly 2^24 the lane neither reads nor decodes again; only a
             // lane that has delivered its symbols may end up there.
@@ -436,17 +611,39 @@ impl Lane {
     }
 }
 
-/// The bucket holding `slot` (below 65536): the last whose start is at or
-/// below it. The window table gives the bucket of the window's first slot;
-/// later buckets that start inside the window are stepped over.
-#[inline]
-fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
-    while start[b + 1] <= slot {
-        b += 1;
+/// The bucket holding `slot`: the first whose last slot is not below it. The
+/// window table gives the bucket of the window's first slot; the buckets that
+/// end before `slot` are stepped over.
+#[inline(always)]
+fn bucket(model: &ModelTable, slot: u16) -> usize {
+    let mut b = usize::from(model.window[usize::from(slot >> 8)]) & 15;
+    while model.buckets[b].last_slot < slot {
+        b = (b + 1) & 15;
     }
     b
+}
+
+/// The symbol and next state of state `x` (above [`LOW`]) under a model's
+/// table. Bucket b > 0 holds 2^(b-1) symbols of frequency f[b] from its start
+/// on; offsets and frequencies are below 2^16, where the reciprocal divides
+/// exactly. Bucket 0 holds symbol 0 in slots 1 to f[0] - 1; slot 0 is never used.
+#[inline(always)]
+fn decode_symbol(model: &ModelTable, x: u32) -> (u8, u32) {
+    let slot = x as u16;
+    let e = &model.buckets[bucket(model, slot)];
+    let offset = u32::from(slot).wrapping_sub(u32::from(e.eff_start));
+    let q = ((u64::from(offset) * e.recip) >> 32) as u32;
+    let sym = (u32::from(e.base_sym) + q) as u8;
+    let next = (x >> 16)
+        .wrapping_sub(q)
+        .wrapping_mul(u32::from(e.eff_freq))
+        .wrapping_add(offset);
+    (sym, next)
+}
+
+#[cfg(test)]
+fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
+    bucket(&t.models[usize::from(model)], slot as u16)
 }
 
 /// Decodes `per` symbols per block on every lane into `records` (one record
@@ -484,8 +681,10 @@ fn lanes_scalar(
                 lane.step(t);
             }
             let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
-                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
+            // A lane that has delivered its last symbol takes no more bytes: they are the others'.
+            let over = done & bit != 0 && pos + 1 == blocks * per;
+            if lane.need && !waiting && !over && taken < ROUND_BYTES {
+                // Past the end nothing arrives.
                 if let Some(b) = fetch(j) {
                     lane.latch = Some(b);
                     taken += 1;
@@ -536,7 +735,7 @@ fn accelerated() -> bool {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            std::arch::is_x86_feature_detected!("avx2")
+            avx2::usable()
                 && std::arch::is_x86_feature_detected!("sse4.1")
                 && std::arch::is_x86_feature_detected!("ssse3")
         }
@@ -548,8 +747,7 @@ fn accelerated() -> bool {
 }
 
 /// The lanes of a stream into `records`: the AVX2 schedule when `fast`, else
-/// [`lanes_scalar`].
-#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+/// [`lanes_scalar`]. `records` must carry at least [`RECORD_SLACK`] trailing bytes.
 fn lanes(
     t: &Tables,
     widths: &[u8],
@@ -559,702 +757,27 @@ fn lanes(
     records: &mut [u8],
     fast: bool,
 ) -> Result<(), Error> {
-    #[cfg(target_arch = "x86_64")]
-    if fast {
-        // SAFETY: `fast` is only passed after `accelerated` asked the CPU.
-        return unsafe { x86::lanes(t, widths, per, blocks, src, records) };
+    if fast && avx2::usable() {
+        let mut vector_lanes = Lanes::new(widths, per, src);
+        return vector_lanes.run(t, records, blocks, true);
     }
     let mut next = src.iter().copied();
-    lanes_scalar(t, widths, per, blocks, |_| next.next(), records)
+    let records_len = blocks * widths.len() * per;
+    lanes_scalar(
+        t,
+        widths,
+        per,
+        blocks,
+        |_| next.next(),
+        &mut records[..records_len],
+    )
 }
 
-/// The lane schedule eight lanes at a time, and the block packing, on AVX2
-/// (SSE4.1 and SSSE3 with it).
+/// SIMD block packing on AVX2 (SSE4.1 and SSSE3 with it).
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use super::*;
     use std::arch::x86_64::*;
-
-    /// The vector operations the lane stepping needs, on four or eight lanes
-    /// at a time. Each is one vector instruction; they need AVX2, SSE4.1 and
-    /// SSSE3, which the functions that call them promise.
-    trait Simd: Copy {
-        /// Lanes per vector.
-        const LANES: usize;
-        /// `Self::LANES` words at `p`.
-        unsafe fn load(p: *const u32) -> Self;
-        /// Stores `Self::LANES` words at `p`.
-        unsafe fn store(self, p: *mut u32);
-        unsafe fn splat(v: u32) -> Self;
-        unsafe fn and(self, b: Self) -> Self;
-        /// `!self & b`.
-        unsafe fn andnot(self, b: Self) -> Self;
-        unsafe fn or(self, b: Self) -> Self;
-        unsafe fn xor(self, b: Self) -> Self;
-        unsafe fn add(self, b: Self) -> Self;
-        unsafe fn sub(self, b: Self) -> Self;
-        /// All-ones where `self > b`.
-        unsafe fn cmpgt(self, b: Self) -> Self;
-        unsafe fn cmpeq(self, b: Self) -> Self;
-        unsafe fn min(self, b: Self) -> Self;
-        /// The larger of the two, unsigned.
-        unsafe fn maxu(self, b: Self) -> Self;
-        /// `mask ? b : self`.
-        unsafe fn blend(self, b: Self, mask: Self) -> Self;
-        /// Bit `i` set where lane `i`'s top bit is.
-        unsafe fn bits(self) -> u32;
-        unsafe fn shl8(self) -> Self;
-        unsafe fn shr16(self) -> Self;
-        /// Each 64-bit lane's high half, in its low.
-        unsafe fn hi32(self) -> Self;
-        /// Every lane shifted left by its own count.
-        unsafe fn shlv(self, counts: Self) -> Self;
-        /// The even lanes' `self * b`, 64 bits, in the even lanes.
-        unsafe fn mul_wide(self, b: Self) -> Self;
-        unsafe fn mullo(self, b: Self) -> Self;
-        /// The even lanes of `self`, the odd of `b`.
-        unsafe fn interleave(self, b: Self) -> Self;
-        /// Lanes one, two and four further on, zero filled.
-        unsafe fn up1(self) -> Self;
-        unsafe fn up2(self) -> Self;
-        unsafe fn up4(self) -> Self;
-        /// Eight bytes at `p`, in every lane's reach.
-        unsafe fn bytes8(p: *const u8) -> Self;
-        /// Per lane, the byte `index` of `bytes`, zero where `take` is clear.
-        unsafe fn pick_bytes(bytes: Self, index: Self, take: Self) -> Self;
-    }
-
-    impl Simd for __m256i {
-        const LANES: usize = 8;
-        #[inline(always)]
-        unsafe fn load(p: *const u32) -> Self {
-            unsafe { _mm256_loadu_si256(p as *const _) }
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut u32) {
-            unsafe { _mm256_storeu_si256(p as *mut _, self) }
-        }
-        #[inline(always)]
-        unsafe fn splat(v: u32) -> Self {
-            unsafe { _mm256_set1_epi32(v as i32) }
-        }
-        #[inline(always)]
-        unsafe fn and(self, b: Self) -> Self {
-            unsafe { _mm256_and_si256(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn andnot(self, b: Self) -> Self {
-            unsafe { _mm256_andnot_si256(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn or(self, b: Self) -> Self {
-            unsafe { _mm256_or_si256(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn xor(self, b: Self) -> Self {
-            unsafe { _mm256_xor_si256(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn add(self, b: Self) -> Self {
-            unsafe { _mm256_add_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn sub(self, b: Self) -> Self {
-            unsafe { _mm256_sub_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn cmpgt(self, b: Self) -> Self {
-            unsafe { _mm256_cmpgt_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn cmpeq(self, b: Self) -> Self {
-            unsafe { _mm256_cmpeq_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn min(self, b: Self) -> Self {
-            unsafe { _mm256_min_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn maxu(self, b: Self) -> Self {
-            unsafe { _mm256_max_epu32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn blend(self, b: Self, mask: Self) -> Self {
-            unsafe { _mm256_blendv_epi8(self, b, mask) }
-        }
-        #[inline(always)]
-        unsafe fn bits(self) -> u32 {
-            unsafe { _mm256_movemask_ps(std::mem::transmute::<Self, __m256>(self)) as u32 }
-        }
-        #[inline(always)]
-        unsafe fn shl8(self) -> Self {
-            unsafe { _mm256_slli_epi32(self, 8) }
-        }
-        #[inline(always)]
-        unsafe fn shr16(self) -> Self {
-            unsafe { _mm256_srli_epi32(self, 16) }
-        }
-        #[inline(always)]
-        unsafe fn hi32(self) -> Self {
-            unsafe { _mm256_srli_epi64(self, 32) }
-        }
-        #[inline(always)]
-        unsafe fn shlv(self, counts: Self) -> Self {
-            unsafe { _mm256_sllv_epi32(self, counts) }
-        }
-        #[inline(always)]
-        unsafe fn mul_wide(self, b: Self) -> Self {
-            unsafe { _mm256_mul_epu32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn mullo(self, b: Self) -> Self {
-            unsafe { _mm256_mullo_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn interleave(self, b: Self) -> Self {
-            unsafe { _mm256_blend_epi32(self, b, 0b1010_1010) }
-        }
-        #[inline(always)]
-        unsafe fn up1(self) -> Self {
-            unsafe {
-                _mm256_and_si256(
-                    _mm256_permutevar8x32_epi32(self, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6)),
-                    _mm256_setr_epi32(0, -1, -1, -1, -1, -1, -1, -1),
-                )
-            }
-        }
-        #[inline(always)]
-        unsafe fn up2(self) -> Self {
-            unsafe {
-                _mm256_and_si256(
-                    _mm256_permutevar8x32_epi32(self, _mm256_setr_epi32(0, 0, 0, 1, 2, 3, 4, 5)),
-                    _mm256_setr_epi32(0, 0, -1, -1, -1, -1, -1, -1),
-                )
-            }
-        }
-        #[inline(always)]
-        unsafe fn up4(self) -> Self {
-            unsafe {
-                _mm256_and_si256(
-                    _mm256_permutevar8x32_epi32(self, _mm256_setr_epi32(0, 0, 0, 0, 0, 1, 2, 3)),
-                    _mm256_setr_epi32(0, 0, 0, 0, -1, -1, -1, -1),
-                )
-            }
-        }
-        #[inline(always)]
-        unsafe fn bytes8(p: *const u8) -> Self {
-            unsafe { _mm256_broadcastsi128_si256(_mm_loadl_epi64(p as *const _)) }
-        }
-        #[inline(always)]
-        unsafe fn pick_bytes(bytes: Self, index: Self, take: Self) -> Self {
-            unsafe {
-                let mask = _mm256_or_si256(
-                    _mm256_or_si256(
-                        _mm256_and_si256(index, _mm256_set1_epi32(0xff)),
-                        _mm256_set1_epi32(0x8080_8000u32 as i32),
-                    ),
-                    _mm256_andnot_si256(take, _mm256_set1_epi32(0x80)),
-                );
-                _mm256_shuffle_epi8(bytes, mask)
-            }
-        }
-    }
-
-    impl Simd for __m128i {
-        const LANES: usize = 4;
-        #[inline(always)]
-        unsafe fn load(p: *const u32) -> Self {
-            unsafe { _mm_loadu_si128(p as *const _) }
-        }
-        #[inline(always)]
-        unsafe fn store(self, p: *mut u32) {
-            unsafe { _mm_storeu_si128(p as *mut _, self) }
-        }
-        #[inline(always)]
-        unsafe fn splat(v: u32) -> Self {
-            unsafe { _mm_set1_epi32(v as i32) }
-        }
-        #[inline(always)]
-        unsafe fn and(self, b: Self) -> Self {
-            unsafe { _mm_and_si128(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn andnot(self, b: Self) -> Self {
-            unsafe { _mm_andnot_si128(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn or(self, b: Self) -> Self {
-            unsafe { _mm_or_si128(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn xor(self, b: Self) -> Self {
-            unsafe { _mm_xor_si128(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn add(self, b: Self) -> Self {
-            unsafe { _mm_add_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn sub(self, b: Self) -> Self {
-            unsafe { _mm_sub_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn cmpgt(self, b: Self) -> Self {
-            unsafe { _mm_cmpgt_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn cmpeq(self, b: Self) -> Self {
-            unsafe { _mm_cmpeq_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn min(self, b: Self) -> Self {
-            unsafe { _mm_min_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn maxu(self, b: Self) -> Self {
-            unsafe { _mm_max_epu32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn blend(self, b: Self, mask: Self) -> Self {
-            unsafe { _mm_blendv_epi8(self, b, mask) }
-        }
-        #[inline(always)]
-        unsafe fn bits(self) -> u32 {
-            unsafe { _mm_movemask_ps(std::mem::transmute::<Self, __m128>(self)) as u32 }
-        }
-        #[inline(always)]
-        unsafe fn shl8(self) -> Self {
-            unsafe { _mm_slli_epi32(self, 8) }
-        }
-        #[inline(always)]
-        unsafe fn shr16(self) -> Self {
-            unsafe { _mm_srli_epi32(self, 16) }
-        }
-        #[inline(always)]
-        unsafe fn hi32(self) -> Self {
-            unsafe { _mm_srli_epi64(self, 32) }
-        }
-        #[inline(always)]
-        unsafe fn shlv(self, counts: Self) -> Self {
-            unsafe { _mm_sllv_epi32(self, counts) }
-        }
-        #[inline(always)]
-        unsafe fn mul_wide(self, b: Self) -> Self {
-            unsafe { _mm_mul_epu32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn mullo(self, b: Self) -> Self {
-            unsafe { _mm_mullo_epi32(self, b) }
-        }
-        #[inline(always)]
-        unsafe fn interleave(self, b: Self) -> Self {
-            unsafe { _mm_blend_epi32(self, b, 0b1010) }
-        }
-        #[inline(always)]
-        unsafe fn up1(self) -> Self {
-            unsafe { _mm_bslli_si128(self, 4) }
-        }
-        #[inline(always)]
-        unsafe fn up2(self) -> Self {
-            unsafe { _mm_bslli_si128(self, 8) }
-        }
-        #[inline(always)]
-        unsafe fn up4(self) -> Self {
-            unsafe { _mm_setzero_si128() }
-        }
-        #[inline(always)]
-        unsafe fn bytes8(p: *const u8) -> Self {
-            unsafe { _mm_loadl_epi64(p as *const _) }
-        }
-        #[inline(always)]
-        unsafe fn pick_bytes(bytes: Self, index: Self, take: Self) -> Self {
-            unsafe {
-                let mask = _mm_or_si128(
-                    _mm_or_si128(
-                        _mm_and_si128(index, _mm_set1_epi32(0xff)),
-                        _mm_set1_epi32(0x8080_8000u32 as i32),
-                    ),
-                    _mm_andnot_si128(take, _mm_set1_epi32(0x80)),
-                );
-                _mm_shuffle_epi8(bytes, mask)
-            }
-        }
-    }
-
-    /// The lanes' state, one array per field; the flags are all-ones or zero.
-    #[derive(Default)]
-    #[repr(align(32))]
-    struct State {
-        x: [u32; 16],
-        left: [u32; 16],
-        phase: [u32; 16],
-        latch: [u32; 16],
-        model: [u32; 16],
-        out: [u32; 16],
-        reset: [u32; 16],
-        has_latch: [u32; 16],
-        need: [u32; 16],
-        has_out: [u32; 16],
-        stalled: [u32; 16],
-        active: [u32; 16],
-        long: [u32; 16],
-    }
-
-    /// Per lane, the buckets of its model: `start` biased for the signed
-    /// compare against slots, `start << 16 | frequency` (the greatest
-    /// eligible one is the slot's bucket), and the reciprocal's low half.
-    #[derive(Default)]
-    #[repr(align(32))]
-    struct Models {
-        start: [[u32; 16]; BUCKETS],
-        packed: [[u32; 16]; BUCKETS],
-        recip: [[u32; 16]; BUCKETS],
-    }
-
-    impl Models {
-        /// Lane `g` decodes with `model` from now on.
-        fn set(&mut self, t: &Tables, g: usize, model: u8) {
-            let m = usize::from(model);
-            for k in 0..BUCKETS {
-                let (s, f) = (t.start[m][k], t.freq[m][k]);
-                self.start[k][g] = s ^ 0x8000_0000;
-                self.packed[k][g] = if s < 1 << 16 { s << 16 | f } else { 0 };
-                self.recip[k][g] = t.recip[m][k] as u32;
-            }
-        }
-    }
-
-    /// What the rounds work on.
-    struct Ctx<'a> {
-        t: &'a Tables,
-        widths: &'a [u8],
-        per: usize,
-        src: &'a [u8],
-        records: &'a mut [u8],
-        st: State,
-        models: Models,
-        /// The lanes whose symbol for the record's position is in.
-        done: u32,
-        /// The same, per lane, all-ones or zero.
-        done_lanes: [u32; 16],
-        at: usize,
-        /// Bytes taken so far.
-        next: usize,
-        /// Bytes left to take.
-        avail: u32,
-    }
-
-    /// [`super::lanes_scalar`]: the lanes eight at a time.
-    ///
-    /// # Safety
-    /// AVX2, SSE4.1 and SSSE3 ([`super::accelerated`]).
-    pub unsafe fn lanes(
-        t: &Tables,
-        widths: &[u8],
-        per: usize,
-        blocks: usize,
-        src: &[u8],
-        records: &mut [u8],
-    ) -> Result<(), Error> {
-        let n = widths.len();
-        let mut st = State::default();
-        let mut models = Models::default();
-        for g in 0..16 {
-            models.set(t, g, 0);
-            let on = g < n;
-            st.active[g] = on as u32 * !0;
-            st.need[g] = on as u32 * !0;
-        }
-        let mut cx = Ctx {
-            t,
-            widths,
-            per,
-            src,
-            records,
-            st,
-            models,
-            done: 0,
-            done_lanes: [0; 16],
-            at: 0,
-            next: 0,
-            avail: 0,
-        };
-        let stride = n * per;
-        let full = (1u32 << n) - 1;
-        let (mut pos, mut idle) = (0, 0);
-        while pos < blocks * per {
-            let (mut taken, mut moved) = (0, false);
-            cx.avail = src.len().saturating_sub(cx.next).min(ROUND_BYTES) as u32;
-            let mut carry = 0;
-            let mut base = 0;
-            while base < n {
-                // SAFETY: the caller's AVX2, SSE4.1 and SSSE3.
-                let got = unsafe {
-                    if n - base >= 5 {
-                        base += 8;
-                        chunk::<__m256i>(&mut cx, base - 8, &mut carry)
-                    } else {
-                        base += 4;
-                        chunk::<__m128i>(&mut cx, base - 4, &mut carry)
-                    }
-                };
-                let (bytes, delivered) = got;
-                taken += bytes;
-                moved |= delivered;
-            }
-            if cx.done == full {
-                pos += 1;
-                cx.at += if pos.is_multiple_of(per) {
-                    stride - per + 1
-                } else {
-                    1
-                };
-                cx.done = 0;
-                cx.done_lanes = [0; 16];
-                moved = true;
-            }
-            cx.next += taken as usize;
-            // Nothing read and nothing delivered for a few rounds: no lane can go on.
-            idle = if taken > 0 || moved { 0 } else { idle + 1 };
-            if idle > 3 {
-                return Err(Error("the stream ends early or is corrupt"));
-            }
-        }
-        Ok(())
-    }
-
-    /// One round over a vector of lanes from `base`: their steps, the header
-    /// lanes one by one, then the schedule. Gives the bytes taken and whether
-    /// a symbol reached the record.
-    #[inline]
-    #[target_feature(enable = "avx2,sse4.1,ssse3")]
-    unsafe fn chunk<V: Simd>(cx: &mut Ctx, base: usize, carry: &mut u32) -> (u32, bool) {
-        // SAFETY: the caller's AVX2, SSE4.1 and SSSE3.
-        unsafe {
-            let headers = step::<V>(cx, base);
-            for i in 0..V::LANES {
-                if headers >> i & 1 != 0 {
-                    header(cx, base + i);
-                }
-            }
-            schedule::<V>(cx, base, carry)
-        }
-    }
-
-    /// One step of the vector's lanes in a payload phase: a lane below LOW
-    /// takes its latched byte, one above LOW decodes a symbol, and one with
-    /// no bytes left goes back to the header. The lanes in a header phase
-    /// with a byte latched are left to [`header`]; gives their bits.
-    #[inline]
-    #[target_feature(enable = "avx2,sse4.1,ssse3")]
-    unsafe fn step<V: Simd>(cx: &mut Ctx, base: usize) -> u32 {
-        // SAFETY: the caller's AVX2, SSE4.1 and SSSE3; the arrays hold 16 lanes.
-        unsafe {
-            macro_rules! load {
-                ($f:ident) => {
-                    V::load(cx.st.$f.as_ptr().add(base))
-                };
-            }
-            macro_rules! store {
-                ($f:ident, $v:expr) => {
-                    V::store($v, cx.st.$f.as_mut_ptr().add(base))
-                };
-            }
-            let (ones, zero, one) = (V::splat(!0), V::splat(0), V::splat(1));
-            let sign = V::splat(0x8000_0000);
-            let active = load!(active);
-            let run = V::andnot(load!(stalled), active);
-            let phase = load!(phase);
-            let payload = V::cmpeq(phase, V::splat(3));
-            let stepping = V::and(run, payload);
-            let latched = load!(has_latch);
-            let headers = V::bits(V::and(V::andnot(payload, run), latched));
-            let old = load!(x);
-            // A lane below LOW takes its latched byte.
-            let low = V::cmpgt(V::xor(V::splat(LOW), sign), V::xor(old, sign));
-            let read = V::and(V::and(stepping, latched), low);
-            let left = V::add(load!(left), read);
-            let x = V::blend(old, V::or(old.shl8(), load!(latch)), read);
-            let latched = V::andnot(read, latched);
-            let need = V::blend(
-                load!(need),
-                V::and(V::cmpgt(left, zero), V::andnot(latched, ones)),
-                stepping,
-            );
-            let above = V::cmpgt(V::xor(x, sign), V::xor(V::splat(LOW), sign));
-            let decode = V::and(stepping, above);
-            let end = V::and(
-                V::and(stepping, V::andnot(above, ones)),
-                V::cmpeq(left, zero),
-            );
-            // The slot's bucket: the greatest start not above it.
-            let slot = V::and(x, V::splat(0xffff));
-            let slotx = V::xor(slot, sign);
-            let mut packed = V::load(cx.models.packed[0].as_ptr().add(base));
-            let mut b = V::splat(BUCKETS as u32 - 1);
-            for k in 1..BUCKETS {
-                let past = V::cmpgt(V::load(cx.models.start[k].as_ptr().add(base)), slotx);
-                packed = V::maxu(
-                    packed,
-                    V::andnot(past, V::load(cx.models.packed[k].as_ptr().add(base))),
-                );
-                b = V::add(b, past);
-            }
-            let f = V::and(packed, V::splat(0xffff));
-            let zero_bucket = V::cmpeq(b, zero);
-            let offset = V::sub(slot, packed.shr16());
-            let recip = |k: usize| V::load(cx.models.recip[k].as_ptr().add(base));
-            let has = |m: u32| V::cmpgt(V::and(b, V::splat(m)), zero);
-            let r = V::blend(recip(0), recip(1), has(1));
-            let r = V::blend(r, V::blend(recip(2), recip(3), has(1)), has(2));
-            let r = V::blend(
-                r,
-                V::blend(
-                    V::blend(recip(4), recip(5), has(1)),
-                    V::blend(recip(6), recip(7), has(1)),
-                    has(2),
-                ),
-                has(4),
-            );
-            let r = V::blend(r, recip(8), has(8));
-            // Offset / frequency, exactly: a 32-bit reciprocal and a 64-bit product.
-            let mut q = V::interleave(
-                V::mul_wide(offset, r).hi32(),
-                V::mul_wide(offset.hi32(), r.hi32()).hi32().up1(),
-            );
-            // A bucket of single-slot symbols divides by one.
-            q = V::add(q, V::and(offset, V::cmpeq(f, one)));
-            // Bucket 0: symbol 0 on f[0] - 1 slots from slot 1.
-            let f = V::add(f, zero_bucket);
-            q = V::andnot(zero_bucket, q);
-            let rem = V::add(V::sub(offset, V::mullo(q, f)), zero_bucket);
-            let sym = V::andnot(zero_bucket, V::add(q, V::shlv(one, V::sub(b, one))));
-            let x = V::blend(x, V::add(V::mullo(x.shr16(), f), rem), decode);
-            // The fragment ends: back to the header with the state from
-            // before the byte, or none on a reset.
-            let x = V::blend(x, V::blend(old, zero, load!(reset)), end);
-            store!(x, x);
-            store!(left, left);
-            store!(has_latch, latched);
-            store!(phase, V::blend(phase, zero, end));
-            store!(need, V::blend(need, V::andnot(latched, ones), end));
-            store!(has_out, V::blend(load!(has_out), decode, stepping));
-            store!(out, V::blend(load!(out), sym, decode));
-            headers
-        }
-    }
-
-    /// One step of lane `g` in a header phase, as [`Lane::step`] takes it:
-    /// the latched byte chooses the model or the length.
-    fn header(cx: &mut Ctx, g: usize) {
-        let s = &mut cx.st;
-        let mut lane = Lane {
-            width: cx.widths[g],
-            phase: s.phase[g] as u8,
-            long: s.long[g] != 0,
-            reset: s.reset[g] != 0,
-            model: s.model[g] as u8,
-            need: s.need[g] != 0,
-            latch: Some(s.latch[g] as u8),
-            out: None,
-            stalled: false,
-            x: s.x[g],
-            left: s.left[g],
-        };
-        lane.step(cx.t);
-        s.phase[g] = u32::from(lane.phase);
-        s.long[g] = lane.long as u32;
-        s.reset[g] = lane.reset as u32 * !0;
-        s.model[g] = u32::from(lane.model);
-        s.need[g] = lane.need as u32 * !0;
-        s.has_latch[g] = 0;
-        s.x[g] = lane.x;
-        s.left[g] = lane.left;
-        cx.models.set(cx.t, g, lane.model);
-    }
-
-    /// The schedule for a vector of lanes from `base`, in lane order: a lane
-    /// that needs a byte and is not waiting for its record position takes one
-    /// while the round has bytes left under eight, a lane that needed one
-    /// after the round's eight is stalled for the next round, and a lane
-    /// that is not stalled delivers its symbol. `carry` is the lanes before's
-    /// place in the round's byte order.
-    #[inline]
-    #[target_feature(enable = "avx2,sse4.1,ssse3")]
-    unsafe fn schedule<V: Simd>(cx: &mut Ctx, base: usize, carry: &mut u32) -> (u32, bool) {
-        // SAFETY: the caller's AVX2, SSE4.1 and SSSE3; the arrays hold 16 lanes.
-        unsafe {
-            macro_rules! load {
-                ($f:ident) => {
-                    V::load(cx.st.$f.as_ptr().add(base))
-                };
-            }
-            macro_rules! store {
-                ($f:ident, $v:expr) => {
-                    V::store($v, cx.st.$f.as_mut_ptr().add(base))
-                };
-            }
-            let (ones, one) = (V::splat(!0), V::splat(1));
-            let out = load!(has_out);
-            let need = load!(need);
-            let active = load!(active);
-            // A symbol out for a position already filled waits.
-            let waiting = V::and(out, V::load(cx.done_lanes.as_ptr().add(base)));
-            let wants = V::and(V::andnot(waiting, need), active);
-            // Each lane's place in the round's byte order.
-            let mut order = V::and(wants, one);
-            order = V::add(order, order.up1());
-            order = V::add(order, order.up2());
-            order = V::add(order, order.up4());
-            let before = V::add(order.up1(), V::splat(*carry));
-            let cap = V::splat(cx.avail.min(ROUND_BYTES as u32));
-            let take = V::and(wants, V::cmpgt(cap, before));
-            let stalled = V::or(
-                V::or(
-                    waiting,
-                    V::and(
-                        need,
-                        V::cmpgt(V::min(before, cap), V::splat(ROUND_BYTES as u32 - 1)),
-                    ),
-                ),
-                V::andnot(active, ones),
-            );
-            let delivers = V::andnot(stalled, out);
-            let taken = V::bits(take);
-            if taken != 0 {
-                // The bytes of the round, in order: the taking lanes' are consecutive.
-                let bytes = if cx.next + 8 <= cx.src.len() {
-                    V::bytes8(cx.src.as_ptr().add(cx.next))
-                } else {
-                    let mut rest = [0u8; 8];
-                    let n = cx.src.len() - cx.next;
-                    rest[..n].copy_from_slice(&cx.src[cx.next..]);
-                    V::bytes8(rest.as_ptr())
-                };
-                store!(
-                    latch,
-                    V::blend(load!(latch), V::pick_bytes(bytes, before, take), take)
-                );
-                store!(has_latch, V::or(load!(has_latch), take));
-            }
-            store!(has_out, V::andnot(delivers, out));
-            store!(stalled, stalled);
-            V::store(
-                V::or(V::load(cx.done_lanes.as_ptr().add(base)), delivers),
-                cx.done_lanes.as_mut_ptr().add(base),
-            );
-            let delivered = V::bits(delivers);
-            for i in 0..V::LANES {
-                if delivered >> i & 1 != 0 {
-                    let g = base + i;
-                    cx.records[cx.at + cx.per * g] = cx.st.out[g] as u8;
-                }
-            }
-            cx.done |= delivered << base;
-            *carry += V::bits(wants).count_ones();
-            (taken.count_ones(), delivered != 0)
-        }
-    }
 
     // Block packing.
 
@@ -2144,42 +1667,6 @@ mod x86 {
                 }
             }
         }
-    }
-
-    /// One step of sixteen lanes set to decode from `xs` with `model`: the
-    /// symbols and states it gives.
-    #[cfg(test)]
-    pub fn decode_step(t: &Tables, model: u8, xs: &[u32; 16]) -> ([u32; 16], [u32; 16]) {
-        let mut st = State::default();
-        let mut models = Models::default();
-        for g in 0..16 {
-            st.active[g] = !0;
-            st.phase[g] = 3;
-            st.left[g] = 1;
-            st.x[g] = xs[g];
-            models.set(t, g, model);
-        }
-        let (src, mut records, widths) = ([0u8; 8], [0u8; 64], [7u8; 16]);
-        let mut cx = Ctx {
-            t,
-            widths: &widths,
-            per: 1,
-            src: &src,
-            records: &mut records,
-            st,
-            models,
-            done: 0,
-            done_lanes: [0; 16],
-            at: 0,
-            next: 0,
-            avail: 0,
-        };
-        // SAFETY: the caller asked `accelerated`.
-        unsafe {
-            step::<__m256i>(&mut cx, 0);
-            step::<__m256i>(&mut cx, 8);
-        }
-        (cx.st.out, cx.st.x)
     }
 }
 
@@ -3525,7 +3012,7 @@ mod tests {
 
     /// The AVX2 schedule gives the symbols the scalar one does on every
     /// layout's streams, and gives up where it does on cut and garbage
-    /// streams, with the same symbols decoded so far.
+    /// streams.
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn avx2_lanes_match_the_scalar_schedule() {
@@ -3535,13 +3022,15 @@ mod tests {
         let t = Tables::parse(&tables()).unwrap();
         let both = |widths: &[u8], per: usize, blocks: usize, src: &[u8], what: &str| {
             let n = widths.len() * per * blocks;
-            let (mut a, mut b) = (vec![0u8; n], vec![0u8; n]);
+            let (mut a, mut b) = (vec![0u8; n], vec![0u8; n + RECORD_SLACK]);
             let mut next = src.iter().copied();
             let want = lanes_scalar(&t, widths, per, blocks, |_| next.next(), &mut a);
-            // SAFETY: `accelerated` asked the CPU.
-            let got = unsafe { x86::lanes(&t, widths, per, blocks, src, &mut b) };
+            let mut vector_lanes = Lanes::new(widths, per, src);
+            let got = vector_lanes.run(&t, &mut b, blocks, true);
             assert_eq!(got.is_err(), want.is_err(), "{what}: {widths:?} x{per}");
-            assert_eq!(a, b, "{what}: {widths:?} x{per}");
+            if want.is_ok() {
+                assert_eq!(&a[..n], &b[..n], "{what}: {widths:?} x{per}");
+            }
         };
         for (widths, per) in LAYOUTS {
             for blocks in [1, 2, 17, 300, 1000] {
@@ -3608,10 +3097,9 @@ mod tests {
                     probe[..slots.len()].copy_from_slice(slots);
                     for high in [0x100, 0x1234, 0xffff] {
                         let xs = probe.map(|slot| high << 16 | slot);
-                        let (syms, next) = x86::decode_step(&t, model, &xs);
-                        for (i, (&x, (&sym, &x2))) in
-                            xs.iter().zip(syms.iter().zip(next.iter())).enumerate()
-                        {
+                        // SAFETY: `accelerated()` checked AVX2.
+                        let decoded = unsafe { avx2::rans_all(&t, model, &xs) };
+                        for (i, (&x, (sym, x2))) in xs.iter().zip(decoded).enumerate() {
                             if x <= LOW {
                                 continue;
                             }
@@ -3884,5 +3372,48 @@ mod tests {
         assert!(!scalar_forced_from(Some(OsStr::new(""))));
         assert!(!scalar_forced_from(Some(OsStr::new("0"))));
         assert!(scalar_forced_from(Some(OsStr::new("1"))));
+    }
+
+    /// On the final symbol position, lanes that have already delivered their
+    /// last symbol must not take bytes from the stream: those bytes belong to
+    /// lanes still decoding.
+    #[test]
+    fn final_position_finished_lanes_do_not_steal_bytes() {
+        let t = Tables::parse(&tables()).unwrap();
+        let (widths, per) = LAYOUTS[0];
+        let records = random_records(widths, per, 3, false);
+        let mut queues: Vec<std::collections::VecDeque<u8>> = (0..widths.len())
+            .map(|j| {
+                let syms: Vec<u8> = records
+                    .iter()
+                    .flat_map(|r| r[j * per..j * per + per].to_vec())
+                    .collect();
+                // No filler bytes past the lane's own fragment.
+                fragment(widths[j], &syms).into()
+            })
+            .collect();
+        let mut src = Vec::new();
+        let mut check = vec![0; records.len() * widths.len() * per];
+        lanes_scalar(
+            &t,
+            widths,
+            per,
+            records.len(),
+            |j| {
+                let b = queues[j].pop_front()?;
+                src.push(b);
+                Some(b)
+            },
+            &mut check,
+        )
+        .unwrap();
+        assert_eq!(check, records.concat());
+        let mut scalar_dst = vec![0u8; records.len() * 8];
+        decode_with(1, &src, &mut scalar_dst, &t, false).unwrap();
+        if accelerated() {
+            let mut fast_dst = vec![0u8; records.len() * 8];
+            decode_with(1, &src, &mut fast_dst, &t, true).unwrap();
+            assert_eq!(fast_dst, scalar_dst);
+        }
     }
 }

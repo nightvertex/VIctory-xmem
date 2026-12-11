@@ -52,6 +52,9 @@ const LIVE_US: u64 = 100_000;
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+/// Hold the camera's "looked lately" timestamp after mouse motion stops so
+/// on-foot movement does not immediately auto-recenter behind the character.
+const RECENTER_HOLD_US: u64 = 2_000_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -69,8 +72,86 @@ static CAM_DX: AtomicI32 = AtomicI32::new(0);
 static CAM_DY: AtomicI32 = AtomicI32::new(0);
 /// When the title last asked for the camera (us since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// When non-zero mouse look motion was last applied (us since [`START`]; 0: never).
+static LAST_MOVE_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+
+/// Tracks what we last left in a `LookInputBlock` aggregator so stale retained
+/// deltas (when the title skips clearing between ticks) are cancelled cleanly.
+#[derive(Clone, Copy, Default)]
+struct LastTurn {
+    agg: u64,
+    left: [f32; 2],
+    added: [f32; 2],
+}
+
+static LAST_TURN: Mutex<LastTurn> = Mutex::new(LastTurn {
+    agg: 0,
+    left: [0.0; 2],
+    added: [0.0; 2],
+});
+
+/// Cancels any stale aggregator delta left over from the previous tick (where
+/// the title multiplied `last.left` by `factor` in place without clearing) and
+/// applies `delta = [dh, dp]`. Returns `Some(out)` when the aggregator should
+/// be written back (either a stale delta was cancelled or `delta` is non-zero).
+fn apply_look_delta(
+    agg: u64,
+    mut cur: [f32; 2],
+    factor: [f32; 2],
+    delta: [f32; 2],
+    last: &mut LastTurn,
+) -> Option<[f32; 2]> {
+    if last.agg != agg {
+        *last = LastTurn {
+            agg,
+            left: [0.0; 2],
+            added: [0.0; 2],
+        };
+    }
+    let mut cancelled = false;
+    if (last.added[0] != 0.0 || last.added[1] != 0.0)
+        && cur[0] == last.left[0] * factor[0]
+        && cur[1] == last.left[1] * factor[1]
+    {
+        cur[0] -= last.added[0] * factor[0];
+        cur[1] -= last.added[1] * factor[1];
+        cancelled = true;
+    }
+    let moved = delta[0] != 0.0 || delta[1] != 0.0;
+    if !cancelled && !moved {
+        last.left = cur;
+        last.added = [0.0, 0.0];
+        return None;
+    }
+    let out = [
+        if cur[0].is_finite() {
+            cur[0] + delta[0]
+        } else {
+            delta[0]
+        },
+        if cur[1].is_finite() {
+            cur[1] + delta[1]
+        } else {
+            delta[1]
+        },
+    ];
+    if out[0].is_finite() && out[1].is_finite() {
+        *last = LastTurn {
+            agg,
+            left: out,
+            added: delta,
+        };
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn recenter_holding(now_us: u64, last_move_us: u64) -> bool {
+    last_move_us != 0 && now_us.saturating_sub(last_move_us) < RECENTER_HOLD_US
+}
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -246,9 +327,12 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         return;
     }
     let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
-        return;
+    let moved = dx != 0 || dy != 0;
+    let now = now_us();
+    if moved {
+        LAST_MOVE_US.store(now, Ordering::Relaxed);
     }
+    let holding = recenter_holding(now, LAST_MOVE_US.load(Ordering::Relaxed));
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
@@ -256,8 +340,11 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
         unsafe {
+            let f0x = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
+            let f0y = (block as *const u8).add(0x24).cast::<f32>().read_unaligned();
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+            let factor = [f0x * zoom_x, f0y * zoom_y];
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
                 zoom_x
             } else {
@@ -274,21 +361,31 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
             let heading_ptr = (block as *mut u8).cast::<f32>();
             let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
-            (block as *mut u8)
-                .add(0x8c)
-                .cast::<f32>()
-                .write_unaligned(1.0);
-            (block as *mut u8)
-                .add(0x90)
-                .cast::<u32>()
-                .write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            let cur = [heading_ptr.read_unaligned(), pitch_ptr.read_unaligned()];
+            let write = {
+                let mut last = LAST_TURN.lock().unwrap_or_else(|e| e.into_inner());
+                apply_look_delta(block, cur, factor, [dh, dp], &mut last)
+            };
+            if let Some(out) = write {
+                heading_ptr.write_unaligned(out[0]);
+                pitch_ptr.write_unaligned(out[1]);
+            }
+            if moved || holding {
+                // Keep the block's "looked lately" timestamp fresh while moving
+                // and for RECENTER_HOLD_US after so auto-recenter pauses.
+                let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
+                (block as *mut u8)
+                    .add(0x90)
+                    .cast::<u32>()
+                    .write_unaligned(now_ms);
+                if moved {
+                    (block as *mut u8)
+                        .add(0x8c)
+                        .cast::<f32>()
+                        .write_unaligned(1.0);
+                    (block as *mut u8).add(0x94).write(1);
+                }
+            }
         }
     });
 }
@@ -422,7 +519,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{LastTurn, RECENTER_HOLD_US, apply_look_delta, parse_direct_camera, recenter_holding};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -437,5 +534,46 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn stale_aggregator_delta_is_cancelled_on_idle_and_moving_ticks() {
+        let mut last = LastTurn::default();
+        let agg = 0x1234_5000;
+        let factor = [0.5f32, 0.25f32];
+
+        // Tick 1: title cleared aggregator ([0.2, 0.4] from stick), mouse adds [-0.1, 0.05].
+        let out1 = apply_look_delta(agg, [0.2, 0.4], factor, [-0.1, 0.05], &mut last).unwrap();
+        assert!((out1[0] - 0.1).abs() < 1e-6);
+        assert!((out1[1] - 0.45).abs() < 1e-6);
+
+        // Tick 2: title failed to clear aggregator and multiplied our leftover by `factor`,
+        // while mouse is idle ([0.0, 0.0]). Stale mouse contribution (-0.1*0.5, 0.05*0.25)
+        // must be subtracted out so only the scaled stick baseline remains.
+        let stale_cur = [out1[0] * factor[0], out1[1] * factor[1]];
+        let out2 = apply_look_delta(agg, stale_cur, factor, [0.0, 0.0], &mut last).unwrap();
+        assert!((out2[0] - 0.2 * factor[0]).abs() < 1e-6);
+        assert!((out2[1] - 0.4 * factor[1]).abs() < 1e-6);
+
+        // Tick 3: mouse stays idle and aggregator was already cleared; nothing to write.
+        assert!(apply_look_delta(agg, [0.0, 0.0], factor, [0.0, 0.0], &mut last).is_none());
+
+        // Tick 4: fresh move followed by a stale moving tick cancels old and adds new.
+        let out4 = apply_look_delta(agg, [0.0, 0.0], factor, [0.3, -0.2], &mut last).unwrap();
+        let stale4 = [out4[0] * factor[0], out4[1] * factor[1]];
+        let out5 = apply_look_delta(agg, stale4, factor, [0.1, 0.05], &mut last).unwrap();
+        assert!((out5[0] - 0.1).abs() < 1e-6);
+        assert!((out5[1] - 0.05).abs() < 1e-6);
+
+        // Switching to a different aggregator block resets `last` cleanly.
+        assert!(apply_look_delta(agg + 0x100, [0.1, 0.05], factor, [0.0, 0.0], &mut last).is_none());
+    }
+
+    #[test]
+    fn recenter_hold_stays_active_for_two_seconds() {
+        assert!(!recenter_holding(1_000, 0));
+        assert!(recenter_holding(1_000_000, 1_000_000));
+        assert!(recenter_holding(1_000_000 + RECENTER_HOLD_US - 1, 1_000_000));
+        assert!(!recenter_holding(1_000_000 + RECENTER_HOLD_US, 1_000_000));
     }
 }

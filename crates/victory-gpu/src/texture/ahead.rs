@@ -372,7 +372,10 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new()
                     .name(format!("uploads ahead {n}"))
-                    .spawn(move || worker.work())
+                    .spawn(move || {
+                        crate::cores::pin_background_worker("uploads ahead");
+                        worker.work();
+                    })
                     .ok()?;
             }
             Some(Queue(queue))

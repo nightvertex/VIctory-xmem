@@ -1,5 +1,6 @@
-//! Series X SDR profiles for the title's PC FidelityFX dispatch: FSR at the
-//! output size the title is given (`VICTORY_OUTPUT`, 3840x2160 its own).
+//! Series X SDR profiles for the title's PC FidelityFX dispatch: AMD FSR 4 or
+//! Intel XeSS at the output size the title is given (`VICTORY_OUTPUT`,
+//! 3840x2160 its own).
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
@@ -63,10 +64,89 @@ impl FsrPreset {
     }
 
     /// The size FidelityFX renders at for `output`: the output times the
-    /// preset's scale, as the title's render size method computes it.
+    /// preset's scale, rounded down to even (matching
+    /// `victory_loader::resolution::apply_even_render_size`).
     pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|size| (size as f32 * self.render_scale()) as u32)
+        scaled_render_size(output, self.render_scale())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum XessPreset {
+    Aa,
+    UltraQuality,
+    Quality,
+    Balanced,
+    Performance,
+}
+
+impl XessPreset {
+    pub(super) fn requested() -> Result<Option<Self>> {
+        match std::env::var("VICTORY_XESS") {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Ok(name) if matches!(name.trim().to_ascii_lowercase().as_str(), "" | "0" | "off") => {
+                Ok(None)
+            }
+            Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
+                .map(Some)
+                .with_context(|| {
+                    format!(
+                        "VICTORY_XESS={name}: expected aa, ultra-quality, quality, balanced, performance or 0"
+                    )
+                }),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "aa" => Some(Self::Aa),
+            "ultra-quality" => Some(Self::UltraQuality),
+            "quality" => Some(Self::Quality),
+            "balanced" => Some(Self::Balanced),
+            "performance" => Some(Self::Performance),
+            _ => None,
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Aa => "aa",
+            Self::UltraQuality => "ultra-quality",
+            Self::Quality => "quality",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    /// FidelityFX SDK quality mode written into the title's upscaler slot.
+    pub(super) fn mode(self) -> u8 {
+        match self {
+            Self::Aa => 0,
+            Self::UltraQuality | Self::Quality => 1,
+            Self::Balanced => 2,
+            Self::Performance => 3,
+        }
+    }
+
+    pub(super) fn render_scale(self) -> f32 {
+        match self {
+            Self::Aa => 1.0,
+            Self::UltraQuality => 1.0 / 1.3,
+            Self::Quality => 2.0 / 3.0,
+            Self::Balanced => 1.0 / 1.7,
+            Self::Performance => 0.5,
+        }
+    }
+
+    /// The size XeSS renders at for `output`, rounded down to even.
+    pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
+        scaled_render_size(output, self.render_scale())
+    }
+}
+
+fn scaled_render_size(output: [u32; 2], scale: f32) -> [u32; 2] {
+    output.map(|size| ((size as f32 * scale) as u32) & !1)
 }
 
 pub(super) fn prepare_fsr(
@@ -74,9 +154,49 @@ pub(super) fn prepare_fsr(
     preset: FsrPreset,
     output: [u32; 2],
 ) -> Result<()> {
+    prepare_upscaler(
+        image,
+        "FSR",
+        preset.name(),
+        preset.mode(),
+        preset.render_scale(),
+        preset != FsrPreset::Quality,
+        preset.render_size(output),
+        output,
+    )
+}
+
+pub(super) fn prepare_xess(
+    image: &mut PreparedImage,
+    preset: XessPreset,
+    output: [u32; 2],
+) -> Result<()> {
+    prepare_upscaler(
+        image,
+        "XeSS",
+        preset.name(),
+        preset.mode(),
+        preset.render_scale(),
+        preset != XessPreset::Quality,
+        preset.render_size(output),
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_upscaler(
+    image: &mut PreparedImage,
+    upscaler: &str,
+    preset_name: &str,
+    mode: u8,
+    scale: f32,
+    custom_scale: bool,
+    expected_render: [u32; 2],
+    output: [u32; 2],
+) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "FSR is unavailable for this retail game build"
+        "{upscaler} is unavailable for this retail game build"
     );
     ensure!(
         *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
@@ -99,7 +219,7 @@ pub(super) fn prepare_fsr(
     );
     const NATIVE_LOAD: u32 = 0x028e_f6a8;
     const QUALITY_LOAD: u32 = 0x028e_f6b2;
-    if preset != FsrPreset::Quality {
+    if custom_scale {
         ensure!(
             *field::<10>(image, NATIVE_LOAD)?
                 == [0xc5, 0xfa, 0x10, 0x05, 0x28, 0x78, 0x6d, 0x03, 0xeb, 0x08]
@@ -109,12 +229,12 @@ pub(super) fn prepare_fsr(
         );
     }
     // The original selector has already run its capability check. An
-    // explicit FSR session uses renderer 7 every time it queries this.
+    // explicit FSR / XeSS session uses renderer 7 every time it queries this.
     *field::<8>(image, 0x007e_9421)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
     // Record the SDK mode and jump to the scaled-scene branch.
     *field::<14>(image, 0x028e_f69a)? = [
         0xb8,
-        preset.mode(),
+        mode,
         0,
         0,
         0,
@@ -128,22 +248,23 @@ pub(super) fn prepare_fsr(
         0xeb,
         0x0a,
     ];
-    if preset != FsrPreset::Quality {
+    if custom_scale {
         // The jump makes the native-scale instruction unreachable. Reuse
         // its RIP operand bytes for a private literal, leaving the constants
         // used by other passes unchanged.
         let local_scale = NATIVE_LOAD + 4;
-        *field::<4>(image, local_scale)? = preset.render_scale().to_le_bytes();
+        *field::<4>(image, local_scale)? = scale.to_le_bytes();
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
     tracing::info!(
+        upscaler,
         renderer = 7,
-        preset = preset.name(),
-        quality = preset.mode(),
-        expected_render = ?preset.render_size(output),
+        preset = preset_name,
+        quality = mode,
+        ?expected_render,
         ?output,
-        "Selected Series X FSR"
+        "Selected Series X host upscaler"
     );
     Ok(())
 }
@@ -169,8 +290,22 @@ mod tests {
     fn presets_render_at_their_share_of_the_output() {
         for (preset, at_4k, at_1440p) in [
             (FsrPreset::Quality, [2560, 1440], [1706, 960]),
-            (FsrPreset::Balanced, [2258, 1270], [1505, 847]),
+            (FsrPreset::Balanced, [2258, 1270], [1504, 846]),
             (FsrPreset::Performance, [1920, 1080], [1280, 720]),
+        ] {
+            assert_eq!(preset.render_size([3840, 2160]), at_4k);
+            assert_eq!(preset.render_size([2560, 1440]), at_1440p);
+        }
+    }
+
+    #[test]
+    fn xess_presets_render_at_their_share_of_the_output() {
+        for (preset, at_4k, at_1440p) in [
+            (XessPreset::Aa, [3840, 2160], [2560, 1440]),
+            (XessPreset::UltraQuality, [2952, 1660], [1968, 1106]),
+            (XessPreset::Quality, [2560, 1440], [1706, 960]),
+            (XessPreset::Balanced, [2258, 1270], [1504, 846]),
+            (XessPreset::Performance, [1920, 1080], [1280, 720]),
         ] {
             assert_eq!(preset.render_size([3840, 2160]), at_4k);
             assert_eq!(preset.render_size([2560, 1440]), at_1440p);
@@ -208,7 +343,7 @@ mod tests {
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
             for output in [[3840, 2160], [2560, 1440]] {
                 assert_eq!(
-                    output.map(|w| (w as f32 * scale) as u32),
+                    output.map(|w| ((w as f32 * scale) as u32) & !1),
                     preset.render_size(output)
                 );
             }

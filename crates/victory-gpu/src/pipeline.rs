@@ -169,14 +169,19 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
     pub(crate) tables: crate::draw::TablePlan,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory;
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether the shader's code can store to any UAV (buffer or image,
-    /// [`stores_any_uav`]); true when its code is not known.
+    /// Whether the shader's code can store to any UAV (buffer or image);
+    /// true when its code is not known.
     pub(crate) writes_uav: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]).
+    /// Whether it can store through raw addresses.
     pub(crate) stores_by_address: bool,
+    /// Whether a pixel shader carries any mandatory `1x1` VRS safety flag
+    /// (`FixedPosition`, `oMask`, `SampleCoverage`, sample/pull barycentrics,
+    /// `discard`/`KILL_ENABLE`, UAV stores/atomics, or POPS ordered sections).
+    /// Pure in-memory warm-cache metadata (zero shader-cache key impact).
+    pub(crate) ps_vrs_unsafe: bool,
 }
 
 #[cfg(windows)]
@@ -300,6 +305,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores: false,
         writes_uav: false,
         stores_by_address: false,
+        ps_vrs_unsafe: true,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -340,15 +346,18 @@ fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Tran
         crate::shader_cache::host_shader(container)?
     };
     crate::hwrt::note_program(container, &ray_queries);
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let writes_uav = programs.is_empty() || programs.iter().any(stores_any_uav);
+    let (stores, writes_uav, stores_by_address) = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
             Some(cs.threads)
         }
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let ps_vrs_unsafe = if crate::vrs::mode() == crate::vrs::VrsMode::Off {
+        true
+    } else {
+        coverage || ps_vrs_unsafe(&programs)
+    };
     let used = programs
         .into_iter()
         .find(|p| {
@@ -369,6 +378,7 @@ fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Tran
         stores,
         writes_uav,
         stores_by_address,
+        ps_vrs_unsafe,
     })
 }
 
@@ -513,7 +523,7 @@ pub(crate) fn builder_runs() -> bool {
 /// (image instructions) and to the program's own scratch memory do not
 /// count: neither reaches a buffer's host copy. After upstream #413,
 /// which leaves scalar-memory stores out and counts image stores.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn stores(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -538,7 +548,7 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
 /// Whether a console program can store to any UAV (buffer OR image/texture) or
 /// has undecodable / indirect-jump code. Used to skip flushing UAV caches on
 /// read-only shader stages during Enhanced Barrier narrowing (`waits.rs`).
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -565,7 +575,7 @@ fn stores_any_uav(program: &victory_shader::NativeProgram) -> bool {
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
 /// whatever they store through views.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
@@ -576,6 +586,92 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
             && i.name().is_none_or(|n| {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             })
+    })
+}
+
+/// Classify buffer, UAV and raw-address stores with a single decode per program.
+#[cfg(windows)]
+fn classify_stores(programs: &[victory_shader::NativeProgram]) -> (bool, bool, bool) {
+    use victory_shader::gfx10::{Encoding, decode};
+    if programs.is_empty() {
+        return (true, true, true);
+    }
+    let mut flags = (false, false, false);
+    for program in programs {
+        let Ok(code) = decode(&program.code) else {
+            return (true, true, true);
+        };
+        for i in &code {
+            match i.encoding {
+                Encoding::Mubuf
+                | Encoding::Mtbuf
+                | Encoding::Smem
+                | Encoding::Flat
+                | Encoding::Global
+                | Encoding::Mimg => {
+                    if i.name().is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }) {
+                        flags.1 = true;
+                        if i.encoding != Encoding::Mimg {
+                            flags.0 = true;
+                        }
+                        if matches!(i.encoding, Encoding::Flat | Encoding::Global) {
+                            flags.2 = true;
+                        }
+                    }
+                }
+                Encoding::Sop1 => {
+                    if i.name()
+                        .is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    {
+                        flags.0 = true;
+                        flags.1 = true;
+                    }
+                }
+                _ => {}
+            }
+            if flags == (true, true, true) {
+                return flags;
+            }
+        }
+    }
+    flags
+}
+
+/// Whether a pixel shader has any mandatory `1x1` VRS safety condition
+/// (evaluated purely from console stage metadata and GFX10 instructions without
+/// touching `victory-shader` or any shader cache key). Ambiguous/missing PS
+/// defaults conservatively to `true`.
+#[cfg(windows)]
+fn ps_vrs_unsafe(programs: &[victory_shader::NativeProgram]) -> bool {
+    use victory_shader::gfx10::{Fields, decode};
+    use victory_shader::{HwStage, native::StageIo};
+
+    let Some(ps) = programs.iter().find(|p| p.stage == HwStage::Ps) else {
+        return true;
+    };
+    let StageIo::Ps {
+        input_addr,
+        db_shader_control,
+        ..
+    } = &ps.io
+    else {
+        return true;
+    };
+    let writes_uav = classify_stores(std::slice::from_ref(ps)).1;
+    if crate::vrs::ps_header_vrs_unsafe(*input_addr, *db_shader_control, writes_uav, false) {
+        return true;
+    }
+    let Ok(code) = decode(&ps.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.name() == Some("s_setreg_b32")
+            && matches!(
+                i.fields(ps.wave64),
+                Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == crate::vrs::HW_REG_POPS_PACKER
+            )
     })
 }
 
@@ -1267,6 +1363,63 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    #[test]
+    fn single_decode_store_differential() {
+        use victory_shader::{NativeProgram, HwStage};
+        use victory_shader::native::{StageIo, ComputeIo};
+        let program = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 8,
+            layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [1,1,1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let legacy = |p: &[NativeProgram]| (
+            p.is_empty() || p.iter().any(stores),
+            p.is_empty() || p.iter().any(stores_any_uav),
+            p.is_empty() || p.iter().any(stores_by_address),
+        );
+        let cases: [(&[u32], (bool,bool,bool)); 5] = [
+            (&[0x7E02_0287, 0xBF81_0000], (false,false,false)),
+            (&[0xE070_1000, 0x8004_0200, 0xBF81_0000], (true,true,false)),
+            (&[0xE0C8_0000, 0x8002_0100, 0xBF81_0000], (true,true,false)),
+            (&[0xBE80_2008, 0xBF81_0000], (true,true,false)),
+            (&[0xE070_1000], (true,true,true)),
+        ];
+        assert_eq!(classify_stores(&[]), (true,true,true));
+        let mut count = 1;
+        for (words, expected) in cases {
+            let p = [program(words)];
+            assert_eq!(legacy(&p), expected);
+            assert_eq!(classify_stores(&p), expected);
+            count += 1;
+        }
+        // exercise all ordered combinations of known decoded cases
+        for (a, _) in cases {
+            for (b, _) in cases {
+                for (c, _) in cases {
+                    let p = [program(a), program(b), program(c)];
+                    assert_eq!(classify_stores(&p), legacy(&p));
+                    count += 1;
+                }
+            }
+        }
+        // cover diverse encoding/opcode combinations, including unknown and truncated
+        // instructions, against the actual legacy decoder and classification.
+        for prefix in [0xBE80_0000u32, 0xE000_0000, 0xE800_0000, 0xF000_0000,
+                       0xDC00_0000, 0xD800_0000, 0xF400_0000] {
+            for op in 0..128u32 {
+                let word = if prefix == 0xBE80_0000 { prefix | (op << 8) }
+                    else { prefix | (op << 18) };
+                let p = [program(&[word, 0x8000_0000, 0xBF81_0000])];
+                assert_eq!(classify_stores(&p), legacy(&p), "{word:08x}");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1027);
+        println!("STORE_DIFFERENTIAL_COMPLETE cases={count}");
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

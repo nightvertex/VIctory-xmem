@@ -110,6 +110,8 @@ pub mod ray_probe;
 mod rect;
 mod sampler;
 mod shader;
+pub mod cascade_tiles;
+pub mod hwrt_callbacks;
 pub mod shadow_mask;
 pub mod glass_dirt;
 pub mod glass_dither;
@@ -134,8 +136,9 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, hdr_clamp_on, host_bvh, host_settings, lds_bounds_on, quad_guard_on,
-    set_host_bvh, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, hdr_clamp_on, host_bvh, host_radv, host_settings, lds_bounds_on,
+    quad_guard_on, set_host_bvh, set_host_max_wave, set_host_radv, set_host_rdna,
+    set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_CASES, NODE_PROBE_RESULT, bvh64_base_words,
@@ -390,6 +393,34 @@ pub(crate) mod rdna {
     /// `v_sin_f32` / `v_cos_f32`: turns passed through fast `2*pi` scaling so
     /// RADV cancels `2*pi * 1/(2*pi)` back to native `v_sin_f32` / `v_cos_f32`.
     pub(crate) const TRIG: u32 = 16;
+    pub(crate) const ALL: u32 = 31;
+}
+
+/// On a host running our patched `dxil-spirv` + RADV (`set_host_radv`): which
+/// custom RADV hardware instruction bridges are active. `VICTORY_RADV_BRIDGES`
+/// takes a bitmask (decimal or `0x` hex; all on by default, `0` disables all).
+pub(crate) fn radv_bridges() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = crate::envs::var("VICTORY_RADV_BRIDGES").ok();
+        parse_set(value.as_deref(), radv_bridge::ALL, radv_bridge::ALL)
+    })
+}
+
+/// The bits of [`radv_bridges`].
+pub(crate) mod radv_bridge {
+    /// `v_fma_mixlo_f16` / `v_fma_mixhi_f16` via `RADV.alu` `fma_f32_to_f16_amd`.
+    pub(crate) const FMA_F16: u32 = 1;
+    /// `image_gather4` / `_l` / `_l_o` / `_b` via `RADV.tex_gather`.
+    pub(crate) const TEX_GATHER: u32 = 2;
+    /// Pre-projected cube coordinates and native `image_sample_d` via `RADV.cube_raw`.
+    pub(crate) const CUBE_RAW: u32 = 4;
+    /// `d16` image/buffer load packing via `RADV.alu` `pack_2xf16`/`f32_to_f16_lo`
+    /// so RADV's `nir_opt_16bit_tex_image` lowers them to native hardware `d16`.
+    pub(crate) const D16_PACK: u32 = 8;
+    /// Extra native RDNA ALU ops (`v_cvt_pkrtz_f16_f32`, `v_mul/mad_{u,i}32_{u,i}24`,
+    /// `v_perm_b32`, `v_alignbit_b32`, `v_alignbyte_b32`) via `RADV.alu`.
+    pub(crate) const ALU_EXTRA: u32 = 16;
     pub(crate) const ALL: u32 = 31;
 }
 
@@ -1105,6 +1136,31 @@ fn emit_program(
             e.interp = 5;
         }
     }
+    // `PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE`: pipeline forces per-sample shading
+    // even when no attribute uses per-sample barycentrics or SV_SampleIndex.
+    if pixel
+        && matches!(native.io, crate::native::StageIo::Ps { per_sample: true, .. })
+        && !inputs.iter().any(|e| matches!(e.interp, 6 | 7) || e.kind == 12)
+    {
+        if let Some(pos) = inputs.iter_mut().find(|e| e.kind == 3) {
+            // `noperspective sample` on SV_Position: valid DXIL and sets
+            // SampleRateShading + PSV0 SampleFrequency.
+            pos.interp = 7;
+        } else {
+            inputs.push(container::SigElement {
+                name: "SV_SampleIndex".into(),
+                index: 0,
+                kind: 12,
+                comp: 5,
+                cols: 1,
+                row: None,
+                col: 0,
+                usage: 1,
+                interp: 0,
+                half: false,
+            });
+        }
+    }
     // Per-primitive outputs are constant. The console never exports a
     // primitive id or cull flag a mesh shader writes (it culls with the
     // primitive export), so those rows are left out.
@@ -1160,6 +1216,7 @@ fn emit_program(
         early_depth,
         loop_probe::applies_to(c.bytes),
         loop_probe::tag_of(c.bytes),
+        cascade_tiles::kind_of(c.bytes),
     )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -1448,6 +1505,7 @@ mod tests {
                     }],
                     input_addr: 2,
                     db_shader_control: 0,
+                    per_sample: false,
                     patches: vec![],
                     formats: None,
                 },
@@ -1501,18 +1559,17 @@ mod tests {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(
             usual,
-            63 | super::bitcode::opt::WIDE | super::bitcode::opt::FIXED,
-            "the default passes include WIDE and FIXED and omit DOM_LOADS"
+            63 | super::bitcode::opt::WIDE
+                | super::bitcode::opt::DOM_LOADS
+                | super::bitcode::opt::FIXED,
+            "the default passes include WIDE, DOM_LOADS and FIXED"
         );
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
-        assert_eq!(
-            parse_shader_opt(Some("511")),
-            usual | super::bitcode::opt::DOM_LOADS
-        );
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -1555,6 +1612,7 @@ mod tests {
             inputs: vec![],
             input_addr: 0,
             db_shader_control,
+            per_sample: false,
             patches: vec![],
             formats: None,
         };
@@ -1650,6 +1708,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                per_sample: false,
                 patches: vec![],
                 formats: None,
             },
@@ -1748,6 +1807,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                per_sample: false,
                 patches: vec![],
                 formats: None,
             },
@@ -1862,6 +1922,7 @@ mod tests {
                     inputs: vec![],
                     input_addr: 0,
                     db_shader_control: 0,
+                    per_sample: false,
                     patches: vec![],
                     formats: None,
                 },
@@ -1964,6 +2025,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                per_sample: false,
                 patches: vec![],
                 formats: None,
             },
@@ -2280,6 +2342,7 @@ mod tests {
                 inputs: vec![],
                 input_addr,
                 db_shader_control: 0,
+                per_sample: false,
                 patches: vec![],
                 formats: None,
             },
@@ -3221,6 +3284,7 @@ mod tests {
                     }],
                     input_addr,
                     db_shader_control: 0,
+                    per_sample: false,
                     patches: vec![],
                     formats: None,
                 },
@@ -3265,6 +3329,80 @@ mod tests {
         assert_eq!(sample[4 + 1], 1, "PSInfo.SampleFrequency");
     }
 
+    #[test]
+    fn per_sample_flag_sets_psv0_sample_frequency() {
+        // v_mov_b32 v0, 0; exp mrt0, v0, v0, v0, v0 done; s_endpgm
+        let words = [0x7E00_0280u32, 0xF800_080F, 0x0000_0000, 0xBF81_0000];
+        let check = |with_pos: bool, per_sample: bool| -> u8 {
+            let native = super::NativeProgram {
+                stage: super::HwStage::Ps,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![],
+                used: vec![],
+                io: crate::native::StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    per_sample,
+                    patches: vec![],
+                    formats: None,
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let pos = SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            };
+            let target = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let isg1 = if with_pos {
+                super::container::signature(&[pos], true)
+            } else {
+                super::container::signature(&[], true)
+            };
+            let osg1 = super::container::signature(&[target], false);
+            let bytes =
+                crate::dxbc::build(&[(super::FourCC::ISG1, &isg1), (super::FourCC::OSG1, &osg1)]);
+            let c = super::Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let out = super::emit(&c, &native, &p, &st, &io, &res).unwrap();
+            #[cfg(windows)]
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            let host = super::Container::parse(&out.dxil).unwrap();
+            host.part(super::FourCC::PSV0).unwrap().data[4 + 1]
+        };
+        assert_eq!(check(true, false), 0);
+        assert_eq!(check(true, true), 1, "per_sample upgrades SV_Position to noperspective sample");
+        assert_eq!(check(false, false), 0);
+        assert_eq!(check(false, true), 1, "per_sample synthesizes SV_SampleIndex when SV_Position absent");
+    }
+
     /// A pixel shader reading channel z of an input whose element starts at
     /// w. Looking the channel up subtracted the element's first channel
     /// before checking the channel lies in it, so in a build with overflow
@@ -3293,6 +3431,7 @@ mod tests {
                 }],
                 input_addr: 0,
                 db_shader_control: 0,
+                per_sample: false,
                 patches: vec![],
                 formats: None,
             },
@@ -3861,6 +4000,7 @@ mod barycentric_tests {
                 }],
                 input_addr,
                 db_shader_control: 0,
+                per_sample: false,
                 patches: vec![],
                 formats: None,
             },

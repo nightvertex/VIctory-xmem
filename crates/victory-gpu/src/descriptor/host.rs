@@ -1445,6 +1445,10 @@ struct Waiting {
     /// Consecutive looks that found committed all-zero memory and deferred
     /// inside the blank-memory grace window.
     blank_looks: u8,
+    /// Wall-clock timestamp (`crate::host::now_ms`, non-zero) when this write
+    /// first deferred for all-zero committed memory, so the grace window does
+    /// not shrink at higher frame rates.
+    blank_since: u64,
     /// Bytes of its memory that were mapped when it was last uploaded
     /// without all of it there; 0: not uploaded yet.
     mapped: u64,
@@ -1673,6 +1677,7 @@ impl TextureQueue {
                 write,
                 looks: 0,
                 blank_looks: 0,
+                blank_since: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0, None),
                 since,
@@ -1954,36 +1959,66 @@ impl TextureQueue {
     }
 
     /// Defers a slot whose committed memory currently reads all zeros, polling
-    /// every `step` frames up to `max_looks` times (`u8::MAX` for unlimited
-    /// deferral while a DirectStorage write is queued). Returns `true` if
-    /// deferred, or `false` once the grace window has elapsed.
+    /// every `step` frames while wall-clock elapsed time since the first blank
+    /// poll is under `max_ms` (`u64::MAX` for unlimited deferral). Returns
+    /// `true` if deferred, or `false` once the wall-clock grace window has
+    /// elapsed so genuinely blank masks and emissive maps upload promptly.
     fn defer_blank(
         &mut self,
         index: u32,
         write: u64,
         frame: u64,
         step: u64,
-        max_looks: u8,
+        max_ms: u64,
+    ) -> bool {
+        self.defer_blank_at(index, write, frame, step, max_ms, crate::host::now_ms())
+    }
+
+    fn defer_blank_at(
+        &mut self,
+        index: u32,
+        write: u64,
+        frame: u64,
+        step: u64,
+        max_ms: u64,
+        now_ms: u64,
     ) -> bool {
         let Some(w) = self.slots.get(&index) else {
             return false;
         };
-        if w.write != write || (max_looks != u8::MAX && w.blank_looks >= max_looks) {
+        if w.write != write {
+            return false;
+        }
+        if max_ms != u64::MAX
+            && w.blank_since != 0
+            && now_ms.saturating_sub(w.blank_since) >= max_ms
+        {
             return false;
         }
         self.edit_wait(index, write, |w| {
             w.due = frame + step.max(1);
-            if max_looks != u8::MAX {
+            if max_ms != u64::MAX {
+                if w.blank_since == 0 {
+                    w.blank_since = now_ms.max(1);
+                }
                 w.blank_looks = w.blank_looks.saturating_add(1);
             }
         })
+    }
+
+    /// Whether a queued slot should wake immediately at `frame` when title
+    /// memory under it is written (`written_slots`): already uploaded (partly
+    /// or whole), or sleeping after a prior `later` or `defer_blank` poll.
+    #[inline]
+    fn should_wake_on_write(w: &Waiting, frame: u64) -> bool {
+        w.mapped > 0 || w.checked.2 != 0 || (w.due > frame && (w.looks > 0 || w.blank_looks > 0))
     }
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
         self.edit_wait(index, write, |w| {
-            (w.due, w.looks, w.blank_looks, w.mapped) = (due, 0, 0, mapped.max(1));
+            (w.due, w.looks, w.blank_looks, w.blank_since, w.mapped) = (due, 0, 0, 0, mapped.max(1));
         });
     }
 
@@ -2004,7 +2039,7 @@ impl TextureQueue {
         watch: Option<u64>,
     ) {
         self.edit_wait(index, write, |w| {
-            (w.due, w.looks, w.blank_looks, w.mapped) = (due, 1, 0, 0);
+            (w.due, w.looks, w.blank_looks, w.blank_since, w.mapped) = (due, 1, 0, 0, 0);
             w.checked = (at.0, at.1, print, looks, uploaded, watch);
         });
     }
@@ -2037,6 +2072,7 @@ impl TextureQueue {
                 write,
                 looks: 0,
                 blank_looks: 0,
+                blank_since: 0,
                 mapped: 0,
                 checked: (0, 0, 0, 0, 0, None),
                 since,
@@ -2746,6 +2782,33 @@ pub(crate) fn probe_view_limit() {
     });
 }
 
+/// Slot counts `(view_slots, sampler_slots)` backed by every shader-visible
+/// [`HostHeap`] on this device. Matches [`HostHeap::new`] so translated title
+/// root signatures can report exact descriptor-heap bounds for statically
+/// bounded SMEM descriptor speculation without ever affecting third-party
+/// shaders on smaller heaps.
+pub(crate) fn preclamped_heap_slots() -> (u32, u32) {
+    probe_view_limit();
+    let null = victory_shader::emit::view_heap_limit();
+    let raw = victory_shader::emit::record_twins();
+    let view_slots = if null == 0 {
+        0
+    } else {
+        let vsharp = raw != 0 && victory_shader::emit::records_vsharp();
+        let tsharp = vsharp && victory_shader::emit::records_tsharp();
+        if tsharp {
+            victory_shader::emit::TSHARP_TOTAL_SLOTS
+        } else if vsharp {
+            victory_shader::emit::VSHARP_TOTAL_SLOTS
+        } else if raw == 0 {
+            null + 1
+        } else {
+            2 * raw
+        }
+    };
+    (view_slots, 2048)
+}
+
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released.
@@ -3442,10 +3505,21 @@ impl HostHeap {
         write: u64,
         frame: u64,
         step: u64,
-        max_looks: u8,
+        max_ms: u64,
     ) -> bool {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        textures.defer_blank(index, write, frame, step, max_looks)
+        textures.defer_blank(index, write, frame, step, max_ms)
+    }
+
+    /// Unmakes `index` to its safe neutral stand-in when `view` is a
+    /// title-filled texture with no landed GPU upload yet (for example after a
+    /// deferred or refused synchronous bake upload), so recycled pool VRAM is
+    /// never sampled.
+    pub(crate) fn unmake_if_unready(&self, index: u32, view: &View) {
+        if !self.sampler && needs_upload_retry(view) {
+            let _made = self.made.lock(index);
+            self.unmake(index);
+        }
     }
 
     /// Ensures slot `index` shows a safe stand-in while waiting on deferred
@@ -3696,7 +3770,7 @@ impl HostHeap {
             textures
                 .slots
                 .get(slot)
-                .is_none_or(|w| w.mapped > 0 || w.checked.2 != 0 || (w.due > frame && w.looks > 0))
+                .is_none_or(|w| TextureQueue::should_wake_on_write(w, frame))
         });
         CONTENT_SLOTS[0].fetch_add(held as u64, Relaxed);
         CONTENT_SLOTS[1].fetch_add(slots.len() as u64, Relaxed);
@@ -3917,7 +3991,7 @@ impl HostHeap {
             self.at(index),
             self.twin(index),
             true,
-            false,
+            true,
             Some(&mut tlas_hold),
             Some(&mut unseen),
         ) {
@@ -3935,6 +4009,15 @@ impl HostHeap {
             false
         } else {
             self.unmake(index);
+            if needs_upload_retry(&view) {
+                let frame = crate::frame::current();
+                if !self.tabled_lately(index, frame) {
+                    self.textures
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .changed(index, frame, frame + 1);
+                }
+            }
             false
         }
     }
@@ -3975,7 +4058,7 @@ impl HostHeap {
                 self.at(slot),
                 self.twin(slot),
                 true,
-                false,
+                true,
                 None,
                 Some(&mut unseen),
             ) {
@@ -3986,6 +4069,15 @@ impl HostHeap {
                 defer_after = defer_after.max(after);
             } else {
                 self.unmake(slot);
+                if needs_upload_retry(&view) {
+                    let frame = crate::frame::current();
+                    if !self.tabled_lately(slot, frame) {
+                        self.textures
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .changed(slot, frame, frame + 1);
+                    }
+                }
             }
         }
         if defer_after != 0 {
@@ -9371,28 +9463,35 @@ void main() {
         let (slot, write) = due[0];
         assert_eq!(slot, 7);
 
-        // Two polls inside a 2-look grace window advance due by 2 frames each.
-        assert!(q.defer_blank(slot, write, 10, 2, 2));
+        // Inside a 1000 ms wall-clock grace window, high-FPS polls keep
+        // deferring regardless of poll count until 1000 ms have elapsed.
+        assert!(q.defer_blank_at(slot, write, 10, 2, 1000, 5000));
         assert!(q.due(11, 8).is_empty());
+        // A write arriving under a blank-deferred slot wakes it immediately
+        // even though `looks == 0`.
+        assert!(TextureQueue::should_wake_on_write(
+            q.slots.get(&slot).unwrap(),
+            11
+        ));
         assert_eq!(q.due(12, 8), vec![(7, write)]);
 
-        assert!(q.defer_blank(slot, write, 12, 2, 2));
-        assert!(q.due(13, 8).is_empty());
-        assert_eq!(q.due(14, 8), vec![(7, write)]);
+        // Still inside 1000 ms after 50 frames (e.g. 60+ FPS -> 850 ms elapsed).
+        assert!(q.defer_blank_at(slot, write, 60, 2, 1000, 5850));
+        assert_eq!(q.due(62, 8), vec![(7, write)]);
 
-        // Third look expires the grace window so genuinely blank textures upload.
-        assert!(!q.defer_blank(slot, write, 14, 2, 2));
+        // Once wall-clock elapsed time reaches 1000 ms, release so genuinely
+        // blank textures upload.
+        assert!(!q.defer_blank_at(slot, write, 62, 2, 1000, 6000));
 
-        // Unlimited deferral (u8::MAX, queued DirectStorage) keeps deferring
-        // without consuming the grace counter.
-        assert!(q.defer_blank(slot, write, 14, 2, u8::MAX));
-        assert_eq!(q.due(16, 8), vec![(7, write)]);
+        // Unlimited deferral (`u64::MAX`) keeps deferring past the grace window.
+        assert!(q.defer_blank_at(slot, write, 62, 2, u64::MAX, 9999));
+        assert_eq!(q.due(64, 8), vec![(7, write)]);
 
-        // A remap/stream_completed (`changed`) resets blank_looks cleanly.
-        q.changed(slot, 16, 17);
-        let (_, write2) = q.due(17, 8)[0];
-        assert!(q.defer_blank(slot, write2, 17, 2, 1));
-        assert!(!q.defer_blank(slot, write2, 19, 2, 1));
+        // A remap/stream_completed (`changed`) resets blank_since cleanly.
+        q.changed(slot, 64, 65);
+        let (_, write2) = q.due(65, 8)[0];
+        assert!(q.defer_blank_at(slot, write2, 65, 2, 500, 7000));
+        assert!(!q.defer_blank_at(slot, write2, 67, 2, 500, 7500));
     }
 
     #[test]

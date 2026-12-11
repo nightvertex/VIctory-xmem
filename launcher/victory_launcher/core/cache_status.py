@@ -25,6 +25,11 @@ _LOG_FP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bmade before \(([0-9a-f]{16})\)"),
     re.compile(r"\bnative-[A-Za-z0-9_+.-]+-([0-9a-f]{16})\b"),
 )
+_SHADER_LOG_TRANSLATOR_RE = re.compile(
+    r"^translator\s+source=([0-9a-f]{32})\b.*\bhw_rt=(std|hwrt|hwrt-nolift)\b",
+    re.MULTILINE,
+)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -49,7 +54,12 @@ def _count_nonempty_lines(path: Path) -> int:
         return 0
 
 
-def _dir_stats(root: Path, *, suffix_filter: str | None = None) -> tuple[int, int, float]:
+def _dir_stats(
+    root: Path,
+    *,
+    suffix_filter: str | None = None,
+    ignore_dotfiles: bool = False,
+) -> tuple[int, int, float]:
     """Return `(total_bytes, matching_file_count, latest_mtime)` under `root` using fast scandir."""
     total_bytes = 0
     file_count = 0
@@ -64,6 +74,8 @@ def _dir_stats(root: Path, *, suffix_filter: str | None = None) -> tuple[int, in
         try:
             with os.scandir(current) as it:
                 for entry in it:
+                    if ignore_dotfiles and entry.name.startswith("."):
+                        continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             dm = entry.stat(follow_symlinks=False).st_mtime
@@ -105,8 +117,13 @@ def detect_log_fingerprint_for_file(log_path: Path) -> str | None:
     return None
 
 
-def detect_hwrt_shader_log_mtime(repo: Path) -> float:
-    """Return newest `shaders-*.log` mtime that logged HWRT traversal lifting, or 0.0."""
+def detect_hwrt_shader_log_mtime(
+    repo: Path,
+    *,
+    expected_source: str = "",
+    hwrt_mode: str = "hwrt",
+) -> float:
+    """Return newest `shaders-*.log` mtime confirming an HWRT shader pass, or 0.0."""
     run_dir = repo / "local" / "run"
     if not run_dir.is_dir():
         return 0.0
@@ -114,10 +131,20 @@ def detect_hwrt_shader_log_mtime(repo: Path) -> float:
         matched = sorted(run_dir.glob("shaders-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
         return 0.0
+    want_mode = hwrt_mode or "hwrt"
     for log_path in matched[:5]:
         try:
-            text = log_path.read_text(encoding="utf-8", errors="replace")
-            if "compute programs with traversal loops:" in text:
+            text = _ANSI_ESCAPE_RE.sub("", log_path.read_text(encoding="utf-8", errors="replace"))
+            m = _SHADER_LOG_TRANSLATOR_RE.search(text)
+            if m:
+                log_src, log_mode = m.group(1), m.group(2)
+                if log_mode == want_mode and (not expected_source or log_src == expected_source):
+                    return log_path.stat().st_mtime
+                continue
+            if want_mode == "hwrt" and (
+                "compute programs with traversal loops:" in text
+                or "the ray-tracing node test by the card's own instruction on=true" in text
+            ):
                 return log_path.stat().st_mtime
         except OSError:
             continue
@@ -195,7 +222,12 @@ class CacheReport:
     warm_bad_lines: int
     warm_refused_lines: int
     early_pipelines_lines: int
+    seed_early_lines: int = 0
     pipeline_folders: tuple[PipelineCacheFolder, ...] = field(default_factory=tuple)
+
+    @property
+    def early_target_count(self) -> int:
+        return max(self.early_pipelines_lines, self.seed_early_lines)
 
     @property
     def active_folder(self) -> PipelineCacheFolder | None:
@@ -247,7 +279,7 @@ def inspect_cache(
 
     shaders_exists = shaders_dir.is_dir()
     if shaders_exists:
-        shader_bytes, shader_count, _ = _dir_stats(shaders_dir)
+        shader_bytes, shader_count, _ = _dir_stats(shaders_dir, ignore_dotfiles=True)
     else:
         shader_bytes, shader_count = 0, 0
 
@@ -339,6 +371,7 @@ def inspect_cache(
         warm_bad_lines=_count_nonempty_lines(pipelines_dir / "warm-bad.txt"),
         warm_refused_lines=_count_nonempty_lines(pipelines_dir / "warm-refused.txt"),
         early_pipelines_lines=_count_nonempty_lines(pipelines_dir / "early-pipelines.txt"),
+        seed_early_lines=_count_nonempty_lines(repo / "config" / "early-pipelines.seed.txt"),
         pipeline_folders=folders,
     )
 

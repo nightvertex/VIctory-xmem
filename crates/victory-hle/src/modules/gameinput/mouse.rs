@@ -14,7 +14,10 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -388,11 +391,14 @@ struct Capture {
 }
 
 static CAPTURE: LazyLock<Mutex<Capture>> = LazyLock::new(|| Mutex::new(Capture::default()));
+static RAW_INIT: Mutex<()> = Mutex::new(());
 static DRIVING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(true);
 static RAW_REGISTERED: AtomicBool = AtomicBool::new(false);
 static RAW_WARNED: AtomicBool = AtomicBool::new(false);
+static SINK_TRIED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CAPTURED_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static LAST_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 static MENU_RELEASED: AtomicBool = AtomicBool::new(false);
@@ -412,8 +418,22 @@ fn auto_drive() -> bool {
 }
 
 fn ensure_raw_input() -> bool {
-    if RAW_REGISTERED.load(Relaxed) {
+    if RAW_REGISTERED.load(Acquire) {
         return true;
+    }
+    let _init = lock(&RAW_INIT);
+    if RAW_REGISTERED.load(Acquire) {
+        return true;
+    }
+    if sink_wanted() && !SINK_TRIED.swap(true, Relaxed) {
+        if start_sink() {
+            RAW_REGISTERED.store(true, Release);
+            tracing::info!("mouse: raw mouse input on its own thread (VICTORY_MOUSE_SINK)");
+            return true;
+        }
+        tracing::warn!(
+            "mouse: raw input thread could not start; falling back to title window raw input"
+        );
     }
     let mouse = RAWINPUTDEVICE {
         usUsagePage: 1,
@@ -425,7 +445,7 @@ fn ensure_raw_input() -> bool {
     // target with zero flags follows whichever window in our process has focus.
     let ok = unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0;
     if ok {
-        RAW_REGISTERED.store(true, Relaxed);
+        RAW_REGISTERED.store(true, Release);
         tracing::info!("mouse: foreground raw mouse input registered");
     } else if !RAW_WARNED.swap(true, Relaxed) {
         tracing::warn!(
@@ -538,8 +558,9 @@ fn acquire(hwnd: HWND) {
         blocked: mouse_buttons(),
         ..Capture::default()
     };
+    CAPTURED_WINDOW.store(hwnd as usize, Relaxed);
     LAST_WINDOW.store(hwnd as usize, Relaxed);
-    CAPTURE_ACTIVE.store(true, Relaxed);
+    CAPTURE_ACTIVE.store(true, Release);
     // SAFETY: an integer flag on our own window and a temporary invisible cursor.
     unsafe {
         wm::SetPropW(hwnd, w!("victory.mouse_look"), 1usize as _);
@@ -571,7 +592,8 @@ fn release(hwnd: HWND) {
             wm::SetCursor(wm::LoadCursorW(null_mut(), wm::IDC_ARROW));
         }
     }
-    CAPTURE_ACTIVE.store(false, Relaxed);
+    CAPTURE_ACTIVE.store(false, Release);
+    CAPTURED_WINDOW.store(0, Relaxed);
     crate::mousehook::clear_motion();
     state.motion.reset();
     *state = Capture::default();
@@ -1373,4 +1395,160 @@ mod tests {
         let past = Instant::now() - Duration::from_secs(10);
         assert!(!raw_fallback_due(Some(past)));
     }
+
+    #[test]
+    fn mouse_sink_env_and_forwarding_gates() {
+        assert!(parse_sink_wanted(None));
+        assert!(parse_sink_wanted(Some("")));
+        assert!(parse_sink_wanted(Some("1")));
+        assert!(!parse_sink_wanted(Some("0")));
+        assert!(!parse_sink_wanted(Some(" 0 ")));
+
+        assert!(sink_should_forward(
+            true, false, false, false, false, 0x1234, 0x1234
+        ));
+        assert!(!sink_should_forward(
+            false, false, false, false, false, 0x1234, 0x1234
+        ));
+        assert!(!sink_should_forward(
+            true, true, false, false, false, 0x1234, 0x1234
+        ));
+        assert!(!sink_should_forward(
+            true, false, true, false, false, 0x1234, 0x1234
+        ));
+        assert!(!sink_should_forward(
+            true, false, false, true, false, 0x1234, 0x1234
+        ));
+        assert!(!sink_should_forward(
+            true, false, false, false, true, 0x1234, 0x1234
+        ));
+        assert!(!sink_should_forward(
+            true, false, false, false, false, 0, 0
+        ));
+        assert!(!sink_should_forward(
+            true, false, false, false, false, 0x1234, 0x5678
+        ));
+    }
+}
+
+// --- Raw mouse input on a thread of its own -------------------------------------------
+//
+// With a null target, `WM_INPUT` goes to the title's window and is read only when the title's
+// own thread pumps its message queue (in bursts roughly every ~40 ms), leaving alternating
+// camera look calls with zero motion and double motion. A hidden `WS_POPUP` window on its own
+// `GetMessageW` thread, registered with `RIDEV_INPUTSINK`, receives every packet as it arrives
+// and forwards it only while the title window is captured, foreground, and not released by the
+// map or F1 menu.
+
+fn parse_sink_wanted(raw: Option<&str>) -> bool {
+    raw.map_or(true, |v| v.trim() != "0")
+}
+
+/// `VICTORY_MOUSE_SINK=0` keeps raw input on the title's window.
+fn sink_wanted() -> bool {
+    static WANTED: LazyLock<bool> =
+        LazyLock::new(|| parse_sink_wanted(std::env::var("VICTORY_MOUSE_SINK").ok().as_deref()));
+    *WANTED
+}
+
+fn sink_should_forward(
+    captured: bool,
+    map_released: bool,
+    menu_released: bool,
+    menu_open: bool,
+    map_open_full: bool,
+    target: usize,
+    front: usize,
+) -> bool {
+    captured
+        && !map_released
+        && !menu_released
+        && !menu_open
+        && !map_open_full
+        && target != 0
+        && target == front
+}
+
+unsafe extern "system" fn sink_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == wm::WM_INPUT && CAPTURE_ACTIVE.load(Acquire) {
+        let target = CAPTURED_WINDOW.load(Relaxed);
+        let map_open_full = MAP_OPEN_HINT.load(Relaxed) && !crate::mapmouse::wheel_only();
+        // SAFETY: plain foreground query.
+        let front = unsafe { wm::GetForegroundWindow() } as usize;
+        if sink_should_forward(
+            true,
+            MAP_RELEASED.load(Relaxed),
+            MENU_RELEASED.load(Relaxed),
+            victory_core::menu::is_open(),
+            map_open_full,
+            target,
+            front,
+        ) {
+            raw_motion(target as HWND, lp);
+        }
+    }
+    // SAFETY: default handling of our own window's message (and raw input cleanup).
+    unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn start_sink() -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("victory-mouse-sink".into())
+        .spawn(move || {
+            // SAFETY: a window class and hidden window owned and pumped by this
+            // thread; the device descriptor matches the advertised size.
+            unsafe {
+                let instance =
+                    windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+                let mut class: wm::WNDCLASSEXW = std::mem::zeroed();
+                class.cbSize = size_of::<wm::WNDCLASSEXW>() as u32;
+                class.lpfnWndProc = Some(sink_proc);
+                class.hInstance = instance;
+                class.lpszClassName = w!("VIctoryMouseSink");
+                wm::RegisterClassExW(&class);
+                let hwnd = wm::CreateWindowExW(
+                    0,
+                    w!("VIctoryMouseSink"),
+                    w!("VIctoryMouseSink"),
+                    wm::WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                );
+                if hwnd.is_null() {
+                    let _ = tx.send(false);
+                    return;
+                }
+                const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+                let device = RAWINPUTDEVICE {
+                    usUsagePage: 1,
+                    usUsage: 2,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: hwnd,
+                };
+                let ok = RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32)
+                    != 0;
+                if !ok {
+                    wm::DestroyWindow(hwnd);
+                    let _ = tx.send(false);
+                    return;
+                }
+                let _ = tx.send(true);
+                let mut message: wm::MSG = std::mem::zeroed();
+                while wm::GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                    wm::TranslateMessage(&message);
+                    wm::DispatchMessageW(&message);
+                }
+            }
+        });
+    spawned.is_ok()
+        && rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
 }

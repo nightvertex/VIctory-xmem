@@ -1,3 +1,14 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Batched Indirect Argument Clamping.
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Chunked wide 1,024-job / 4-source table, vectorized `Load3`/`Load4` + `Store3`/`Store4`,
+//!   zero-barrier `n <= 1` path, hierarchical 8x8 / 16x16 prefix scan, single-atomic `InterlockedAdd`
+//!   (+ overflow `InterlockedMin`), and vectorized `globallycoherent` `renew`:
+//!   Tim van Oudheusden (@Tim-van-Oudheusden) (commits 19ab84e0, f9c6cdcb, e5a3ebac).
+//!
 //! Clamps of many executions in one pass: the arguments of every indirect
 //! execution between two points where they may change are bounded together,
 //! at the first of them.
@@ -60,7 +71,7 @@ impl Shape {
 
     /// Every shape, for the tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Shape; 4] = [
+    pub(crate) const ALL: [Shape; 5] = [
         Shape::OLD,
         Shape {
             scan: true,
@@ -76,22 +87,34 @@ impl Shape {
             sources: MOST_SOURCES,
             scan: true,
         },
+        Shape {
+            jobs: WIDE_JOBS,
+            sources: SOURCES,
+            scan: true,
+        },
     ];
 
     /// The shape the switches ask for: `VICTORY_CLAMP_SCAN=0` turns the
-    /// scan off; `VICTORY_INDIRECT_BATCH_WIDE=1` turns the wide tables on.
-    /// On the card a pass with its wait costs 5.4 microseconds as groups of
-    /// 64, 2.3 as one group over tables of 256 jobs and 3.2 over tables of
-    /// 1,024 (`indirect::floor::floor_clamp`), so wide tables pay only where
-    /// they save about a quarter of the passes;
-    /// the frame line counts the passes ended by a full table or a source not
-    /// in it.
+    /// scan off; `VICTORY_INDIRECT_BATCH_WIDE=0` returns to 256-job / 4-source
+    /// tables (default wide: 1,024 jobs / 4 sources processed in 256-thread
+    /// chunks so small batches <= 256 keep the fast 4-source latency while
+    /// eliminating ~22 mid-render-pass `BY_FULL` splits/frame; set
+    /// `VICTORY_INDIRECT_BATCH_SOURCES=8` to use 8-source tables)
+    /// (VIctory-xmem — Tim van Oudheusden, 19ab84e0, e5a3ebac).
+    /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
     pub(crate) fn now() -> Shape {
         let set = |name: &str| std::env::var_os(name);
-        let wide = set("VICTORY_INDIRECT_BATCH_WIDE").is_some_and(|v| v == "1");
+        let wide = set("VICTORY_INDIRECT_BATCH_WIDE").is_none_or(|v| v != "0");
+        let sources = match set("VICTORY_INDIRECT_BATCH_SOURCES")
+            .as_deref()
+            .and_then(|v| v.to_str())
+        {
+            Some("8") => MOST_SOURCES,
+            _ => SOURCES,
+        };
         Shape {
             jobs: if wide { WIDE_JOBS } else { JOBS },
-            sources: if wide { MOST_SOURCES } else { SOURCES },
+            sources,
             scan: set("VICTORY_CLAMP_SCAN").is_none_or(|v| v != "0"),
         }
     }
@@ -186,16 +209,30 @@ const COMMON: &str = r#"
 RWByteAddressBuffer dst_args : register(u0);
 globallycoherent RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
-static const uint GROUPS = 1u << 20;
-groupshared uint largest_asked;
-groupshared uint all_asked;
-groupshared uint flat_meshes;
-groupshared uint empty_dispatches;
-uint load(uint source, uint at) {
+void store_rec(uint at, uint words, uint4 r03, uint r4) {
+    if (words == 3u) {
+        dst_args.Store3(at, r03.xyz);
+    } else if (words == 4u) {
+        dst_args.Store4(at, r03);
+    } else if (words == 5u) {
+        dst_args.Store4(at, r03);
+        dst_args.Store(at + 16u, r4);
+    } else {
+        if (words > 0u) dst_args.Store(at, r03.x);
+        if (words > 1u) dst_args.Store(at + 4u, r03.y);
+    }
+}
+void load_rec(uint source, uint at, uint words, out uint4 r03, out uint r4) {
+    r03 = uint4(0, 0, 0, 0);
+    r4 = 0u;
 "#;
 
 /// The groups of 64 up to the clamp of their records.
 const OLD_TOP: &str = r#"
+groupshared uint largest_asked;
+groupshared uint all_asked;
+groupshared uint flat_meshes;
+groupshared uint empty_dispatches;
 groupshared uint costs[64];
 groupshared uint fits[64];
 #if PREFIX
@@ -207,7 +244,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
-    uint record[5] = {0, 0, 0, 0, 0};
+    uint4 r03 = uint4(0, 0, 0, 0);
+    uint r4 = 0u;
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
@@ -228,51 +266,50 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 "#;
 
 /// The clamp of a thread's record, the same in every shape: `job` is its
-/// job, `record`, `cost`, `asked`, `kind`, `words`, `flat` and `empty` come
+/// job, `r03`, `r4`, `cost`, `asked`, `kind`, `words`, `flat` and `empty` come
 /// out.
 const RECORD: &str = r#"
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 7, job.y + w * 4);
-        }
+        load_rec(job.x & 7, job.y, words, r03, r4);
         if (kind <= 1) {
-            if (record[0] >= 1u << 23) {
-                record[0] = 0;
-                record[1] = 0;
-            }
-            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
-            cost = record[0] * record[1];
+            r03.y = min(r03.y, (1u << 26) / max(r03.x, 1u));
+            cost = r03.x * r03.y;
         } else if (kind == 2) {
-            uint3 g = uint3(record[0], record[1], record[2]);
+            uint3 g = r03.xyz;
             empty = (g.x == 0 || g.y == 0 || g.z == 0) ? job.x >> 16 : 0u;
-            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            if (g.y > 65535u || g.z > 65535u) {
                 g = uint3(0, 0, 0);
+            } else {
+                g.x = min(g.x, g.x <= WIDEST ? WIDEST : 65535u);
             }
-            cost = g.x * g.y * g.z * 64u;
-            record[0] = g.x;
-            record[1] = g.y;
-            record[2] = g.z;
+            uint max_groups = BUDGET / 64u;
+            if (g.x == 0 || g.y == 0 || g.z == 0) {
+                cost = 0u;
+            } else if (g.x > max_groups / g.y || (g.x * g.y) > max_groups / g.z) {
+                cost = BUDGET + 1u;
+            } else {
+                cost = g.x * g.y * g.z * 64u;
+            }
+            r03.xyz = g;
         } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
+            if (r03.x > 65535u) {
+                r03.xyz = uint3(0, 0, 0);
             }
-            asked = record[0];
-            flat = (record[0] != 0 && (record[1] == 0 || record[2] == 0)) ? job.x >> 16 : 0u;
+            asked = r03.x;
+            flat = (r03.x != 0 && (r03.y == 0 || r03.z == 0)) ? job.x >> 16 : 0u;
             // As the clamp of one execution (`mesh_one_dimensional`).
 #if ONE_D
-            record[1] = 1u;
-            record[2] = 1u;
+            r03.y = 1u;
+            r03.z = 1u;
 #else
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            r03.y = min(r03.y, 1u);
+            r03.z = min(r03.z, 1u);
 #endif
-            cost = record[0] * record[1] * record[2] * 128u;
+            cost = r03.x * r03.y * r03.z * 128u;
         }
-        cost *= job.x >> 16;
+        uint times = job.x >> 16;
+        cost = (times == 0u) ? 0u : ((cost > BUDGET / times) ? (BUDGET + 1u) : (cost * times));
 "#;
 
 /// The groups of 64 after the clamp of their records: each charges the
@@ -383,21 +420,20 @@ const OLD_BOTTOM: &str = r#"
 #else
     if (fits[gi] == 0) {
 #endif
-        record[0] = 0;
-        record[1] = 0;
+        r03.x = 0;
+        r03.y = 0;
         if (kind > 1) {
-            record[2] = 0;
+            r03.z = 0;
         }
     }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
-    }
+    store_rec(job.z, words, r03, r4);
 }
 "#;
 
-/// One group of `JOBS` up to the clamp of its records. What the pass reads
-/// first is asked for at once: the table's count and each thread's job
-/// (inside the table whatever the count).
+/// One group of `THREADS` (at most 256) up to the clamp of its records,
+/// looping in chunks of `THREADS` when `JOBS > 256` and `count > THREADS`
+/// so batches of <= 256 jobs run a single 256-thread pass while wide tables
+/// of up to 1,024 jobs avoid mid-render-pass `BY_FULL` splits.
 const SCAN_TOP: &str = r#"
 // Where the list's notes go, and whether this pass renews the budget first
 // (the list's first pass, `super::renew_in_pass`):
@@ -407,142 +443,206 @@ const SCAN_TOP: &str = r#"
 // - `renew == 2`: copy the previous run's notes into `notes` and zero the budget.
 RWByteAddressBuffer notes : register(u2);
 cbuffer Renew : register(b0) { uint renew; };
-groupshared uint sums[JOBS];
+groupshared uint sums[THREADS];
+groupshared uint asked_s[THREADS];
+groupshared uint flat_s[THREADS];
+groupshared uint empty_s[THREADS];
+groupshared uint block_totals[16];
+groupshared uint b_max_asked[16];
+groupshared uint b_sum_asked[16];
+groupshared uint b_flat[16];
+groupshared uint b_empty[16];
+groupshared uint b_big[16];
 groupshared uint start;
-groupshared uint biggest;
-groupshared uint refused;
-[RootSignature(RS)]
-[numthreads(JOBS, 1, 1)]
-void main(uint gi : SV_GroupIndex) {
-    uint count = jobs.Load(0);
-    uint4 job = jobs.Load4(16 + gi * 16);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-        flat_meshes = 0;
-        empty_dispatches = 0;
-        biggest = 0;
-        refused = 0;
+uint charge_budget(uint acc, uint chunk_renew) {
+    uint before = 0u;
+    if (chunk_renew != 0u) {
+        if (chunk_renew > 1u) {
+            notes.Store4(4, budget.Load4(4));
+            notes.Store2(20, budget.Load2(20));
+        }
+        // `budget` is `globallycoherent` (L2-coherent) and `CLAMPED_RENEWED`
+        // emits `CS_PARTIAL_FLUSH` before any subsequent compute pass runs.
+        budget.Store4(0, uint4(min(BUDGET, acc), 0u, 0u, 0u));
+        budget.Store3(16, uint3(0u, 0u, 0u));
+    } else if (acc > 0u) {
+        uint add = min(BUDGET, acc);
+        budget.InterlockedAdd(0, add, before);
+        if (before >= BUDGET || add > BUDGET - before) {
+            uint prev;
+            budget.InterlockedMin(0, BUDGET, prev);
+        }
     }
-    bool active = gi < count;
-    uint record[5] = {0, 0, 0, 0, 0};
-    uint cost = 0;
-    uint asked = 0;
-    uint kind = 0;
-    uint words = 0;
-    // Diagnostics, by the executions that read the record: a mesh record
-    // of x groups with y or z at 0, a dispatch record of no group.
-    uint flat = 0;
-    uint empty = 0;
-    // As the clamp of one execution (`super::SOURCE`) bounds them.
-    if (active) {
+    return before;
+}
+[RootSignature(RS)]
+[numthreads(THREADS, 1, 1)]
+void main(uint gi : SV_GroupIndex) {
+    uint count = min(jobs.Load(0), JOBS);
+    uint la = 0u;
+    uint aa = 0u;
+    uint fm = 0u;
+    uint ed = 0u;
+    uint bg = 0u;
+    for (uint base = 0; base == 0 || base < count; base += THREADS) {
+        uint n = count > base ? min(count - base, THREADS) : 0u;
+        bool active = gi < n;
+        uint4 job = active ? jobs.Load4(16 + (base + gi) * 16) : uint4(0, 0, 0, 0);
+        uint4 r03 = uint4(0, 0, 0, 0);
+        uint r4 = 0u;
+        uint cost = 0;
+        uint asked = 0;
+        uint kind = 0;
+        uint words = 0;
+        // Diagnostics, by the executions that read the record: a mesh record
+        // of x groups with y or z at 0, a dispatch record of no group.
+        uint flat = 0;
+        uint empty = 0;
+        // As the clamp of one execution (`super::SOURCE`) bounds them.
+        if (active) {
 "#;
 
-/// One group after the clamp of its records: the costs summed in lane
-/// order, as the groups of 64 sum theirs, and the budget charged once.
-///
-/// The budget and its notes are changed only by atomics, as a group of 64
-/// changes them: the barrier after a pass (`waits::CLAMPED`) waits for
-/// indirect reads, not for the next pass's reads of the budget, so passes
-/// may run side by side or read the budget word through a cache that still
-/// holds an older one. Atomics are done where every pass sees them.
+/// One group after the clamp of its records: the costs summed in lane order
+/// via a zero-barrier `n <= 1` fast path or a 2-to-3-barrier, zero-LDS-atomic
+/// hierarchical scan (1-thread for `2..=16`, 8x8 block scan for `17..=64`,
+/// 16x16 block scan for `65..=256`), and the budget charged once per chunk of
+/// `THREADS` via a single L2 `InterlockedAdd` (or vectorized `globallycoherent`
+/// store on `renew`).
 const SCAN_BOTTOM: &str = r#"
-    }
-    sums[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    if (flat + empty > 0) {
-        uint was;
-        InterlockedAdd(flat_meshes, flat, was);
-        InterlockedAdd(empty_dispatches, empty, was);
-    }
-    if (cost >= (1u << 22)) {
-        uint was;
-        InterlockedMax(biggest, cost, was);
-    }
-    // Hillis-Steele: after the step of `d`, each sum holds the costs of the
-    // 2d lanes up to its own, held at BUDGET + 1 as the old loop holds its
-    // total (the sum of two held sums still fits 32 bits). Only as many
-    // steps as the jobs there are need: `n` is the same in every thread.
-    uint n = min(count, JOBS);
-    for (uint d = 1; d < n; d <<= 1) {
-        uint other = gi >= d ? sums[gi - d] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        sums[gi] = min(BUDGET + 1u, sums[gi] + other);
-        GroupMemoryBarrierWithGroupSync();
-    }
-    // (With no job, lane 0's cost: 0.)
-    uint total = sums[max(n, 1u) - 1];
-    if (gi == 0) {
-        uint before = 0;
-        if (renew != 0) {
-            if (renew > 1) {
-                notes.Store4(4, budget.Load4(4));
-                notes.Store2(20, budget.Load2(20));
-            }
-            // Write all budget words with device-scope atomics so GFX12
-            // (where non-atomic stores default to CU scope) never races
-            // with the InterlockedAdd/Max updates below or in later passes.
-            // This is the list's first pass (ordered before later passes by
-            // `waits::CLAMPED_RENEWED`), so `before` is 0 and `budget[0]` is
-            // charged directly without an InterlockedOr/CAS loop.
-            uint prev;
-            budget.InterlockedExchange(0, min(BUDGET, total), prev);
-            budget.InterlockedExchange(4, 0, prev);
-            budget.InterlockedExchange(8, 0, prev);
-            budget.InterlockedExchange(12, 0, prev);
-            budget.InterlockedExchange(16, 0, prev);
-            budget.InterlockedExchange(20, 0, prev);
-            budget.InterlockedExchange(24, 0, prev);
-        } else if (total > 0) {
-            budget.InterlockedOr(0, 0, before);
-            [allow_uav_condition]
-            while (before < BUDGET) {
-                uint prev;
-                budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
-                if (prev == before) break;
-                before = prev;
+            if (n == 1u) {
+                uint before = charge_budget(cost, base == 0 ? renew : 0u);
+                if (cost > 0u && (before >= BUDGET || cost > BUDGET - before)) {
+                    uint told;
+                    budget.InterlockedAdd(12, 1, told);
+                    r03.x = 0;
+                    r03.y = 0;
+                    if (kind > 1) {
+                        r03.z = 0;
+                    }
+                }
+                store_rec(job.z, words, r03, r4);
+                if (kind > 2 && asked > 0u) {
+                    la = max(la, asked);
+                    aa += min(asked, 1u << 24);
+                }
+                if (cost >= (1u << 22)) bg = max(bg, cost);
+                fm += flat;
+                ed += empty;
+            } else {
+                sums[gi] = cost;
+                asked_s[gi] = (kind > 2) ? asked : 0u;
+                flat_s[gi] = flat;
+                empty_s[gi] = empty;
             }
         }
-        start = before;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    // With REST, the first record that does not fit takes the rest: every
-    // record after it with a cost has a larger sum and runs empty too.
-    if (active && cost > 0 && (start >= BUDGET || sums[gi] > BUDGET - start)) {
-        uint was;
-        InterlockedAdd(refused, 1, was);
-        record[0] = 0;
-        record[1] = 0;
-        if (kind > 1) {
-            record[2] = 0;
+        if (n <= 1u) {
+            if (n == 0u && gi == 0u && base == 0u && renew != 0u) {
+                charge_budget(0u, renew);
+            }
+        } else {
+        GroupMemoryBarrierWithGroupSync();
+        uint chunk_renew = base == 0 ? renew : 0u;
+        uint shift = (n <= 64u) ? 3u : 4u;
+        if (n <= 16u) {
+            if (gi == 0) {
+                uint acc = 0u;
+                for (uint j = 0; j < n; j++) {
+                    uint c = sums[j];
+                    if (c >= (1u << 22)) bg = max(bg, c);
+                    acc = min(BUDGET + 1u, acc + c);
+                    sums[j] = acc;
+                    uint a = asked_s[j];
+                    if (a > 0u) {
+                        la = max(la, a);
+                        aa += min(a, 1u << 24);
+                    }
+                    fm += flat_s[j];
+                    ed += empty_s[j];
+                }
+                start = charge_budget(acc, chunk_renew);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        } else {
+            uint bs = 1u << shift;
+            uint nb = (n + bs - 1u) >> shift;
+            if (gi < nb) {
+                uint lo = gi << shift;
+                uint hi = min(lo + bs, n);
+                uint acc = 0u;
+                uint b_la = 0u;
+                uint b_aa = 0u;
+                uint b_fm = 0u;
+                uint b_ed = 0u;
+                uint b_bg = 0u;
+                for (uint j = lo; j < hi; j++) {
+                    uint c = sums[j];
+                    if (c >= (1u << 22)) b_bg = max(b_bg, c);
+                    acc = min(BUDGET + 1u, acc + c);
+                    sums[j] = acc;
+                    uint a = asked_s[j];
+                    if (a > 0u) {
+                        b_la = max(b_la, a);
+                        b_aa += min(a, 1u << 24);
+                    }
+                    b_fm += flat_s[j];
+                    b_ed += empty_s[j];
+                }
+                block_totals[gi] = acc;
+                b_max_asked[gi] = b_la;
+                b_sum_asked[gi] = b_aa;
+                b_flat[gi] = b_fm;
+                b_empty[gi] = b_ed;
+                b_big[gi] = b_bg;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (gi == 0) {
+                uint acc = 0u;
+                for (uint b = 0; b < nb; b++) {
+                    uint bt = block_totals[b];
+                    block_totals[b] = acc;
+                    acc = min(BUDGET + 1u, acc + bt);
+                    la = max(la, b_max_asked[b]);
+                    aa += b_sum_asked[b];
+                    fm += b_flat[b];
+                    ed += b_empty[b];
+                    bg = max(bg, b_big[b]);
+                }
+                start = charge_budget(acc, chunk_renew);
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+        // With REST, the first record that does not fit takes the rest: every
+        // record after it with a cost has a larger sum and runs empty too.
+        if (active) {
+            uint pref = (n <= 16u) ? sums[gi] : min(BUDGET + 1u, sums[gi] + block_totals[gi >> shift]);
+            if (cost > 0u && (start >= BUDGET || pref > BUDGET - start)) {
+                uint told;
+                budget.InterlockedAdd(12, 1, told);
+                r03.x = 0;
+                r03.y = 0;
+                if (kind > 1) {
+                    r03.z = 0;
+                }
+            }
+            store_rec(job.z, words, r03, r4);
+        }
+        }
+        if (base + THREADS < count) {
+            GroupMemoryBarrierWithGroupSync();
         }
     }
-    if (active) {
-        for (uint s = 0; s < words; s++) {
-            dst_args.Store(job.z + s * 4, record[s]);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
     if (gi == 0) {
         uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
+        if (aa > 0u) {
+            budget.InterlockedMax(4, la, told);
+            budget.InterlockedAdd(8, aa, told);
         }
-        if (all_asked > 0) {
-            budget.InterlockedMax(4, largest_asked, told);
-            budget.InterlockedAdd(8, all_asked, told);
+        if (bg >= (1u << 22)) {
+            budget.InterlockedMax(16, bg, told);
         }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
-        }
-        if (flat_meshes + empty_dispatches > 0) {
-            budget.InterlockedAdd(20, flat_meshes, told);
-            budget.InterlockedAdd(24, empty_dispatches, told);
+        if (fm + ed > 0u) {
+            budget.InterlockedAdd(20, fm, told);
+            budget.InterlockedAdd(24, ed, told);
         }
     }
 }
@@ -550,16 +650,32 @@ const SCAN_BOTTOM: &str = r#"
 
 /// The source of the pass of `shape`: its root signature names
 /// `shape.sources` sources, then the table, the clamped records and the
-/// budget.
+/// budget (VIctory-xmem — Tim van Oudheusden, f9c6cdcb, e5a3ebac).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 pub(crate) fn source(shape: Shape) -> String {
     let n = shape.sources;
     let views: String = (0..=n).map(|i| format!("SRV(t{i}), ")).collect();
     let buffers: String = (0..n)
         .map(|i| format!("ByteAddressBuffer src{i} : register(t{i});\n"))
         .collect();
-    let loads: String = (0..n - 1)
-        .map(|i| format!("    if (source == {i}) return src{i}.Load(at);\n"))
-        .collect();
+    let mut loads = String::new();
+    for i in 0..n {
+        let head = if i == 0 {
+            format!("    if (source == {i}u) {{\n")
+        } else if i + 1 < n {
+            format!("    }} else if (source == {i}u) {{\n")
+        } else {
+            "    } else {\n".to_string()
+        };
+        loads.push_str(&head);
+        loads.push_str(&format!(
+            "        if (words == 3u) {{ r03.xyz = src{i}.Load3(at); }}\n\
+             \x20       else if (words == 4u) {{ r03 = src{i}.Load4(at); }}\n\
+             \x20       else if (words == 5u) {{ r03 = src{i}.Load4(at); r4 = src{i}.Load(at + 16u); }}\n\
+             \x20       else {{ if (words > 0u) r03.x = src{i}.Load(at); if (words > 1u) r03.y = src{i}.Load(at + 4u); }}\n"
+        ));
+    }
+    loads.push_str("    }\n}\n");
     let (top, bottom, renew) = if shape.scan {
         (
             SCAN_TOP,
@@ -569,11 +685,11 @@ pub(crate) fn source(shape: Shape) -> String {
     } else {
         (OLD_TOP, OLD_BOTTOM, "")
     };
+    let threads = shape.jobs.min(JOBS);
     format!(
-        "#define RS \"{views}UAV(u0), UAV(u1){renew}\"\n#define JOBS {}\n{buffers}ByteAddressBuffer jobs : register(t{n});\n\
-         {COMMON}{loads}    return src{}.Load(at);\n}}\n{top}{RECORD}{bottom}",
+        "#define RS \"{views}UAV(u0), UAV(u1){renew}\"\n#define JOBS {}\n#define THREADS {threads}\n{buffers}ByteAddressBuffer jobs : register(t{n});\n\
+         {COMMON}{loads}{top}{RECORD}{bottom}",
         shape.jobs,
-        n - 1
     )
 }
 

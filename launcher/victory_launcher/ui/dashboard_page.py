@@ -545,14 +545,17 @@ class DashboardPage(Gtk.Box):
             self._game_row.set_subtitle(game_dir if game_dir else "Not set in run.conf")
             console, _ = doc.effective_value("CONSOLE")
             output, _ = doc.effective_value("VICTORY_OUTPUT")
+            xess, _ = doc.effective_value("VICTORY_XESS")
             fsr, _ = doc.effective_value("VICTORY_FSR")
             rt, _ = doc.effective_value("VICTORY_BVH_BUILDER")
             preset = doc.display_preset_name()
             diverged = doc.preset_diverged_from()
+            xess_active = bool(xess and xess.strip().lower() not in ("0", "off"))
+            upscaler_bit = f"XeSS: {xess}" if xess_active else f"FSR 4: {fsr or 'off'}"
             bits = [
                 f"Console: {console or 'series-x'}",
                 f"Output: {output or 'default'}",
-                f"FSR 4: {fsr or 'off'}",
+                upscaler_bit,
                 f"Ray Tracing: {'on' if rt != '0' else 'off'}",
             ]
             if preset:
@@ -616,9 +619,9 @@ class DashboardPage(Gtk.Box):
         if r.can_play:
             self._play_btn.set_sensitive(True)
             self._stale_btn.set_visible(False)
-            if r.hdr_enabled:
+            if r.hdr_missing_surface:
                 self._hero_subtitle.set_label(
-                    "Warning: HDR is enabled, which is currently broken and prevents the game from booting — disable HDR below."
+                    "HDR10 is enabled without Native Wayland or Gamescope HDR — enable Native Wayland below for HDR output."
                 )
             elif r.hwrt_enabled and (r.shaders_stale or r.warm_stale):
                 self._hero_subtitle.set_label(

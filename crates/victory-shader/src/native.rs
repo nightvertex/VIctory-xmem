@@ -281,6 +281,8 @@ pub enum StageIo {
         input_addr: u32,
         /// `DB_SHADER_CONTROL`: depth export, kill.
         db_shader_control: u32,
+        /// `PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE`: pipeline forces per-sample shading.
+        per_sample: bool,
         patches: Vec<ExportPatch>,
         /// The export formats, where the stage data carries them (0x1c8 descriptions); `None`
         /// for FSSM stage data, which does not.
@@ -1164,6 +1166,13 @@ pub mod header {
     pub const DB_STENCILREFMASK: usize = 0x0c0;
     pub const DB_STENCILREFMASK_BF: usize = 0x0c4;
     pub const CB_TARGET_MASK: usize = 0x0cc;
+    /// `PA_SC_MODE_CNTL_1`: bit 16 (`PS_ITER_SAMPLE`) forces per-sample pixel shading.
+    pub const PA_SC_MODE_CNTL_1: usize = 0x074;
+    pub const PS_ITER_SAMPLE: u32 = 1 << 16;
+    /// `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL`: bit 0 (`OVER_RAST_ENABLE`) enables
+    /// overestimating conservative rasterization.
+    pub const PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: usize = 0x120;
+    pub const OVER_RAST_ENABLE: u32 = 1;
 }
 
 /// The same for a primitive shader (NGG) + pixel shader pipeline, located over the dump's 7,132
@@ -1337,6 +1346,7 @@ pub fn graphics_stages(
             for i in 0..inputs {
                 regs.push(h(header::PS_INPUT_CNTL + 4 * i)?);
             }
+            regs.push(h(header::PA_SC_MODE_CNTL_1)?);
             Some(GraphicsStage {
                 stage: HwStage::Ps,
                 fspx: graphics_fspx(ps_code, ps_meta, &regs, root_flags),
@@ -1365,6 +1375,15 @@ pub struct RenderState {
     pub stencil_control: u32,
     pub stencil_ref_mask: u32,
     pub stencil_ref_mask_bf: u32,
+    /// `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL`.
+    pub conservative_cntl: u32,
+}
+
+impl RenderState {
+    /// Whether `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL.OVER_RAST_ENABLE` is set.
+    pub fn overestimates(&self) -> bool {
+        self.conservative_cntl & header::OVER_RAST_ENABLE != 0
+    }
 }
 
 /// [`RenderState`] from a 0x1c8 pipeline header; `primitive`: a primitive-shader pipeline's.
@@ -1394,6 +1413,7 @@ pub fn render_state(header: &[u8], primitive: bool) -> Result<RenderState, Shade
         stencil_control: h(header::DB_STENCIL_CONTROL)?,
         stencil_ref_mask: h(header::DB_STENCILREFMASK)?,
         stencil_ref_mask_bf: h(header::DB_STENCILREFMASK_BF)?,
+        conservative_cntl: h(header::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL)?,
     })
 }
 
@@ -1743,10 +1763,13 @@ fn fspx_graphics(part: &[u8]) -> Result<NativeProgram, ShaderError> {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let per_sample = r(10 + (control & 0x3f) as usize)
+                .is_ok_and(|m| m & header::PS_ITER_SAMPLE != 0);
             let io = StageIo::Ps {
                 inputs,
                 input_addr: r(3)?,
                 db_shader_control: r(4)?,
+                per_sample,
                 patches: Vec::new(),
                 formats: Some(ExportFormats {
                     col: r(5)?,
@@ -2020,6 +2043,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        per_sample: false,
         patches,
         formats: None,
     })
@@ -2280,6 +2304,7 @@ mod tests {
                         inputs: vec![],
                         input_addr: 0,
                         db_shader_control: 0,
+                        per_sample: false,
                         patches: vec![],
                         formats: None,
                     },
@@ -2965,5 +2990,40 @@ mod graphics_tests {
         assert_eq!(heaps(Some(0x800)), [(RootType::SamplerHeap, 11)]);
         assert_eq!(heaps(Some(0)), []);
         assert_eq!(heaps(None), []);
+    }
+
+    #[test]
+    fn conservative_raster_and_per_sample_decode_from_0x1c8_header() {
+        let (code, m) = (END.to_vec(), meta(1));
+        let piece = GraphicsPieces {
+            code: &code,
+            meta: &m,
+        };
+        let plain = header(&[
+            (header::VS_RSRC2, 4 << 1),
+            (header::PS_RSRC2, 4 << 1),
+            (header::POS_FORMAT, 4),
+        ]);
+        let rs_plain = render_state(&plain, false).unwrap();
+        assert!(!rs_plain.overestimates());
+        let (_, ps_plain) = graphics_stages(&plain, None, Some(piece), Some(piece), None).unwrap();
+        let ps_plain = fspx_program(&ps_plain.unwrap().fspx).unwrap();
+        assert!(matches!(ps_plain.io, StageIo::Ps { per_sample: false, .. }));
+
+        let enabled = header(&[
+            (header::VS_RSRC2, 4 << 1),
+            (header::PS_RSRC2, 4 << 1),
+            (header::POS_FORMAT, 4),
+            (
+                header::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL,
+                header::OVER_RAST_ENABLE,
+            ),
+            (header::PA_SC_MODE_CNTL_1, header::PS_ITER_SAMPLE),
+        ]);
+        let rs_on = render_state(&enabled, false).unwrap();
+        assert!(rs_on.overestimates());
+        let (_, ps_on) = graphics_stages(&enabled, None, Some(piece), Some(piece), None).unwrap();
+        let ps_on = fspx_program(&ps_on.unwrap().fspx).unwrap();
+        assert!(matches!(ps_on.io, StageIo::Ps { per_sample: true, .. }));
     }
 }

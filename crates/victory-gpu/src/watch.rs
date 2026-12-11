@@ -3733,7 +3733,11 @@ pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
         }
         for &(at, len) in &all_ranges {
             if len != 0 {
-                open(&g, at, at.saturating_add(len));
+                let end = at.saturating_add(len);
+                let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+                if PROTECTED.any(first, last) || g.aliased.range(first..last).next().is_some() {
+                    open(&g, at, end);
+                }
             }
         }
     }

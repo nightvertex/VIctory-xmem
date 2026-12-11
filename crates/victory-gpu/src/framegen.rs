@@ -117,19 +117,29 @@ pub(crate) fn same_family(texture_format: DXGI_FORMAT, swap_format: DXGI_FORMAT)
     }
 }
 
-fn is_hdr(format: DXGI_FORMAT) -> bool {
+fn is_hdr_with(format: DXGI_FORMAT, hdr_enabled: bool) -> bool {
     format == DXGI_FORMAT_R16G16B16A16_FLOAT
-        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::host::hdr())
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_enabled)
+}
+
+fn is_hdr(format: DXGI_FORMAT) -> bool {
+    is_hdr_with(format, crate::host::hdr())
+}
+
+fn transfer_and_luminance_with(
+    format: DXGI_FORMAT,
+    hdr_enabled: bool,
+    hdr_nits: f32,
+) -> (u32, [f32; 2]) {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => (TRANSFER_SCRGB, [0.0, 80.0]),
+        DXGI_FORMAT_R10G10B10A2_UNORM if hdr_enabled => (TRANSFER_PQ, [0.0, hdr_nits]),
+        _ => (TRANSFER_SRGB, [0.0, 0.0]),
+    }
 }
 
 fn transfer_and_luminance(format: DXGI_FORMAT) -> (u32, [f32; 2]) {
-    match format {
-        DXGI_FORMAT_R16G16B16A16_FLOAT => (TRANSFER_SCRGB, [0.0, 80.0]),
-        DXGI_FORMAT_R10G10B10A2_UNORM if crate::host::hdr() => {
-            (TRANSFER_PQ, [0.0, crate::host::hdr_nits()])
-        }
-        _ => (TRANSFER_SRGB, [0.0, 0.0]),
-    }
+    transfer_and_luminance_with(format, crate::host::hdr(), crate::host::hdr_nits())
 }
 const NO_SWAPCHAIN_CONTEXT_NOTIFY: u32 = 1 << 3;
 const DEBUG_PACING_LINES: u32 = 1 << 4;
@@ -362,6 +372,20 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
     })
 }
 
+/// Selects a 4.x provider for `effect` on `device` (which enables ML providers
+/// hidden from a null-device query), falling back to the built-in `fallback`.
+fn select_provider(
+    query: CallFn,
+    effect: u64,
+    device: *mut c_void,
+    fallback: u64,
+) -> (u64, bool) {
+    match find_provider(query, effect, device, b"4.") {
+        Some(id) => (id, id != fallback),
+        None => (fallback, false),
+    }
+}
+
 /// Loads AMD's frame generation from `dir`, which turns it on: the DLL's
 /// path, or why not.
 pub(crate) fn load(dir: &Path) -> Result<String, String> {
@@ -399,10 +423,12 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
             destroy: std::mem::transmute::<*const c_void, DestroyFn>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxConfigure")?),
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
-            generator: find_provider(query, CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
+            generator: find_provider(query, CREATE, null_mut(), b"4.")
+                .or_else(|| find_provider(query, CREATE, null_mut(), b"3."))
+                .ok_or("no built-in Frame Generation 4 or 3 provider")?,
+            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"4.")
+                .or_else(|| find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
+                .ok_or("no built-in Frame Generation 4 or 3 swap chain provider")?,
             query,
         }
     };
@@ -510,16 +536,31 @@ pub(crate) fn idle() -> bool {
     DEFERRED.load(Ordering::Relaxed)
 }
 
+/// Maximum sleep duration before [`idle`] could trigger a deferred real
+/// present (`None` when nothing is deferred).
+pub(crate) fn idle_wait() -> Option<std::time::Duration> {
+    if !DEFERRED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (started, finished) = crate::host::submissions();
+    slotting().idle_wait(Instant::now(), finished >= started)
+}
+
 /// Submissions up to `number` landed at `at`; called after `FINISHED` holds it.
 pub(crate) fn landed(number: u64, at: Instant) {
     // Pairs with the fence in `watch`: either we see its WATCH or it sees our FINISHED.
     std::sync::atomic::fence(Ordering::SeqCst);
-    if number < WATCH.load(Ordering::Relaxed) {
-        return;
+    if number >= WATCH.load(Ordering::Relaxed) {
+        let mut slot = slotting();
+        slot.landed(number, at);
+        WATCH.store(slot.watching(), Ordering::Relaxed);
     }
-    let mut slot = slotting();
-    slot.landed(number, at);
-    WATCH.store(slot.watching(), Ordering::Relaxed);
+    if DEFERRED.load(Ordering::Relaxed) {
+        let (started, finished) = crate::host::submissions();
+        if finished >= started {
+            crate::queue::wake_idle();
+        }
+    }
 }
 
 fn watch(slot: &mut slot::Slot, now: Instant) {
@@ -833,6 +874,7 @@ impl Presentation {
     /// off, for another format, or if the SDK refuses it.
     pub(crate) fn create(
         factory: &IDXGIFactory2,
+        device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -848,38 +890,61 @@ impl Presentation {
             );
             return None;
         }
-        let mut version = Version {
-            header: header(SWAPCHAIN_VERSION),
-            version: 4 << 22,
+        let (swapchain_id, with_device) =
+            select_provider(api.query, SWAPCHAIN_CREATE, device.as_raw(), api.swapchain);
+        let create_with = |id: u64| -> Result<(Context, *mut c_void), u32> {
+            let mut version = Version {
+                header: header(SWAPCHAIN_VERSION),
+                version: 4 << 22,
+            };
+            let mut provider = ProviderOverride {
+                header: Header {
+                    kind: OVERRIDE_VERSION,
+                    next: &mut version.header,
+                },
+                id,
+            };
+            let mut output = null_mut();
+            let mut args = SwapchainDesc {
+                header: Header {
+                    kind: SWAPCHAIN_CREATE,
+                    next: &mut provider.header,
+                },
+                output: &mut output,
+                hwnd,
+                desc,
+                fullscreen_desc: null(),
+                factory: factory.as_raw(),
+                queue: queue.as_raw(),
+            };
+            let proxy = Context::create(api, &mut args.header)?;
+            Ok((proxy, output))
         };
-        let mut provider = ProviderOverride {
-            header: Header {
-                kind: OVERRIDE_VERSION,
-                next: &mut version.header,
-            },
-            id: api.swapchain,
-        };
-        let mut output = null_mut();
-        let mut args = SwapchainDesc {
-            header: Header {
-                kind: SWAPCHAIN_CREATE,
-                next: &mut provider.header,
-            },
-            output: &mut output,
-            hwnd,
-            desc,
-            fullscreen_desc: null(),
-            factory: factory.as_raw(),
-            queue: queue.as_raw(),
-        };
-        let proxy = Context::create(api, &mut args.header)
-            .inspect_err(|code| {
+        let (proxy, output, with_device) = match create_with(swapchain_id) {
+            Ok((proxy, output)) => (proxy, output, with_device),
+            Err(code) if with_device => {
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: device 4.x proxy swap chain failed; falling back to built-in provider"
+                );
+                let (proxy, output) = create_with(api.swapchain)
+                    .inspect_err(|code| {
+                        tracing::warn!(
+                            code,
+                            "FidelityFX frame generation: no proxy swap chain; presenting without it"
+                        )
+                    })
+                    .ok()?;
+                (proxy, output, false)
+            }
+            Err(code) => {
                 tracing::warn!(
                     code,
                     "FidelityFX frame generation: no proxy swap chain; presenting without it"
-                )
-            })
-            .ok()?;
+                );
+                return None;
+            }
+        };
         if output.is_null() {
             return None;
         }
@@ -887,6 +952,7 @@ impl Presentation {
         let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
         tracing::info!(
             provider = proxy.provider(),
+            with_device,
             "FidelityFX frame generation: proxy swap chain"
         );
         Some((
@@ -983,6 +1049,58 @@ impl Presentation {
         ARMED.store(false, Ordering::Relaxed);
     }
 
+    /// Updates cached format/resolution state after `ResizeBuffers` on the
+    /// swap chain (`PengVIn #1957`): a format transition (e.g. SDR `RGBA8` to
+    /// HDR10 `R10G10B10A2` or scRGB `RGBA16F`) invalidates the FFX generator
+    /// context so the next `renew()` recreates it with the matching
+    /// `HIGH_DYNAMIC_RANGE` flag and `ffx_surface_format`, and drops stale
+    /// `Direct` / `UiPlane` textures.
+    pub(crate) fn on_format_or_size_changed(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) {
+        self.disable(chain);
+        if self.ui_registered {
+            self.set_ui(None);
+        }
+        let format_changed = self.reset_for_format_or_size(format);
+        tracing::info!(
+            width,
+            height,
+            format = format.0,
+            hdr = is_hdr(format),
+            format_changed,
+            direct = self.direct.is_some(),
+            "FidelityFX frame generation: invalidated state after swap chain resize/format change"
+        );
+    }
+
+    fn reset_for_format_or_size(&mut self, format: DXGI_FORMAT) -> bool {
+        let format_changed = self.format != format;
+        self.ui_texture = None;
+        if let Some(d) = &mut self.direct {
+            d.scene = None;
+            d.generated = None;
+            d.real = None;
+            d.cleared = None;
+            d.pending = None;
+        }
+        if format_changed {
+            self.format = format;
+            self.generator = None;
+            self.key = None;
+            self.retry_after = None;
+            self.next_id = 0;
+            self.continuous = 0;
+            self.logged = false;
+            self.held = None;
+        }
+        format_changed
+    }
+
     /// `rect`: where the frame is in the back buffer (left, top, width,
     /// height); the rest is black bars, which the generator leaves alone.
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, rect: [u32; 4]) -> Configure {
@@ -1025,6 +1143,10 @@ impl Presentation {
         rect: [u32; 4],
         frame: u64,
     ) -> bool {
+        if !supports_format(self.format) {
+            self.disable(chain);
+            return false;
+        }
         let Some(input) = take_inputs().filter(|i| {
             i.frame
                 .render
@@ -1212,40 +1334,61 @@ impl Presentation {
         // SAFETY: a live proxy swap chain; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
         let (screen, render, flags) = key;
-        let mut backend = BackendDx12 {
-            header: header(BACKEND_DX12),
-            device: device.as_raw(),
+        let (generator_id, with_device) =
+            select_provider(self.api.query, CREATE, device.as_raw(), self.api.generator);
+        let create_with = |id: u64| {
+            let mut backend = BackendDx12 {
+                header: header(BACKEND_DX12),
+                device: device.as_raw(),
+            };
+            let mut version = Version {
+                header: Header {
+                    kind: VERSION,
+                    next: &mut backend.header,
+                },
+                version: (4 << 22) | 2,
+            };
+            let mut provider = ProviderOverride {
+                header: Header {
+                    kind: OVERRIDE_VERSION,
+                    next: &mut version.header,
+                },
+                id,
+            };
+            let mut args = Create {
+                header: Header {
+                    kind: CREATE,
+                    next: &mut provider.header,
+                },
+                flags: flags | if is_hdr(self.format) { HIGH_DYNAMIC_RANGE } else { 0 },
+                display: screen,
+                max_render: render,
+                format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
+            };
+            Context::create(self.api, &mut args.header)
         };
-        let mut version = Version {
-            header: Header {
-                kind: VERSION,
-                next: &mut backend.header,
-            },
-            version: (4 << 22) | 2,
+        let (created, with_device) = match create_with(generator_id) {
+            Ok(context) => (Ok(context), with_device),
+            Err(code) if with_device => {
+                tracing::warn!(
+                    code,
+                    ?screen,
+                    ?render,
+                    "FidelityFX frame generation: device 4.x generator failed; falling back to built-in provider"
+                );
+                (create_with(self.api.generator), false)
+            }
+            Err(code) => (Err(code), false),
         };
-        let mut provider = ProviderOverride {
-            header: Header {
-                kind: OVERRIDE_VERSION,
-                next: &mut version.header,
-            },
-            id: self.api.generator,
-        };
-        let mut args = Create {
-            header: Header {
-                kind: CREATE,
-                next: &mut provider.header,
-            },
-            flags: flags | if is_hdr(self.format) { HIGH_DYNAMIC_RANGE } else { 0 },
-            display: screen,
-            max_render: render,
-            format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
-        };
-        match Context::create(self.api, &mut args.header) {
+        match created {
             Ok(context) => {
                 tracing::info!(
                     provider = context.provider(),
+                    with_device,
                     ?screen,
                     ?render,
+                    format = self.format.0,
+                    hdr = is_hdr(self.format),
                     "FidelityFX frame generation: generator for the upscaled frames"
                 );
                 self.generator = Some(Box::new(Generator {
@@ -1884,6 +2027,9 @@ impl Presentation {
             }
             // SAFETY: an open list; both textures live through it.
             unsafe { list.list.ResourceBarrier(&before) };
+            let sdr_to_pq = self.format == DXGI_FORMAT_R10G10B10A2_UNORM
+                && crate::host::hdr()
+                && !is_hdr(view);
             let drawn = composer.resample(
                 host,
                 slot,
@@ -1892,6 +2038,7 @@ impl Presentation {
                 &own,
                 (display[0], display[1]),
                 (rect[0], rect[1], rect[2], rect[3]),
+                sdr_to_pq,
             );
             // SAFETY: as above; the states return whether or not it was drawn.
             unsafe { list.list.ResourceBarrier(&after) };
@@ -2123,6 +2270,57 @@ mod tests {
     }
 
     #[test]
+    fn device_query_prefers_ml_four_provider_and_falls_back_when_absent() {
+        unsafe extern "C" fn query(ctx: *mut *mut c_void, desc: *mut Header) -> u32 {
+            // SAFETY: find_provider passes its live Versions description.
+            let versions = unsafe { &mut *desc.cast::<Versions>() };
+            if !ctx.is_null() || versions.header.kind != GET_VERSIONS {
+                return 1;
+            }
+            let with_ml = versions.device == 0x1000 as *mut c_void;
+            // SAFETY: count is live; ids/names hold `count` entries on the second call.
+            unsafe {
+                if versions.ids.is_null() {
+                    *versions.count = if with_ml { 2 } else { 1 };
+                } else if with_ml {
+                    *versions.ids = match versions.effect {
+                        CREATE => 402,
+                        SWAPCHAIN_CREATE => 400,
+                        _ => return 1,
+                    };
+                    *versions.ids.add(1) = 316;
+                    *versions.names = c"4.0.2".as_ptr();
+                    *versions.names.add(1) = c"3.1.6".as_ptr();
+                } else {
+                    *versions.ids = 316;
+                    *versions.names = c"3.1.6".as_ptr();
+                }
+            }
+            OK
+        }
+
+        // Null device only sees built-in 3.1.6.
+        assert_eq!(find_provider(query, CREATE, null_mut(), b"4."), None);
+        assert_eq!(find_provider(query, CREATE, null_mut(), b"3."), Some(316));
+
+        // ML-capable device selects 4.x and marks `with_device = true`.
+        let ml_dev = 0x1000 as *mut c_void;
+        assert_eq!(select_provider(query, CREATE, ml_dev, 316), (402, true));
+        assert_eq!(
+            select_provider(query, SWAPCHAIN_CREATE, ml_dev, 316),
+            (400, true)
+        );
+
+        // Non-ML device cleanly falls back to the built-in 3.1.6 id.
+        let non_ml_dev = 0x2000 as *mut c_void;
+        assert_eq!(select_provider(query, CREATE, non_ml_dev, 316), (316, false));
+        assert_eq!(
+            select_provider(query, SWAPCHAIN_CREATE, non_ml_dev, 316),
+            (316, false)
+        );
+    }
+
+    #[test]
     fn validates_camera_axes_against_dispatch_and_rejects_mismatches() {
         let fov_deg = 60.0f32;
         let cam = crate::external::Camera {
@@ -2170,5 +2368,98 @@ mod tests {
         assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT), (TRANSFER_SCRGB, [0.0, 80.0]));
         assert!(same_family(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM));
         assert!(same_family(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
+
+    #[test]
+    fn format_transitions_update_hdr_flags_and_invalidate_generator_state() {
+        unsafe extern "C" fn noop_create(_: *mut *mut c_void, _: *mut Header, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn noop_destroy(_: *mut *mut c_void, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn noop_call(_: *mut *mut c_void, _: *mut Header) -> u32 {
+            OK
+        }
+        static SDK: Api = Api {
+            create: noop_create,
+            destroy: noop_destroy,
+            configure: noop_call,
+            query: noop_call,
+            dispatch: noop_call,
+            generator: 0,
+            swapchain: 0,
+        };
+        let mut p = Presentation {
+            api: &SDK,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            proxy: None,
+            direct: Some(Direct {
+                latency: "6".into(),
+                pending: Some((7, false)),
+                scene: None,
+                generated: None,
+                real: None,
+                cleared: Some([0, 0, 2560, 1440]),
+                marks: Vec::new(),
+                us_per_tick: 0.0,
+            }),
+            generator: None,
+            key: Some(([2560, 1440], [1706, 960], 0)),
+            armed: false,
+            next_id: 42,
+            continuous: 10,
+            last_frame: 100,
+            base_presents: 0,
+            logged: true,
+            held: None,
+            ui_registered: false,
+            ui_texture: None,
+            retry_after: Some(Instant::now()),
+        };
+
+        // Size-only change keeps format and generator key (next prepare renews for new display size),
+        // while dropping direct cached surfaces and pending state.
+        assert!(!p.reset_for_format_or_size(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(p.format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(!is_hdr(p.format));
+        assert_eq!(ffx_surface_format(p.format), Some(RGBA8_UNORM));
+        assert!(p.key.is_some());
+        assert_eq!(p.direct.as_ref().unwrap().pending, None);
+        assert_eq!(p.direct.as_ref().unwrap().cleared, None);
+
+        // SDR -> R10G10B10A2 transition updates format, FFX surface format, HDR/transfer mapping,
+        // and invalidates generator key/id so renew recreates the FFX context with the new format.
+        assert!(p.reset_for_format_or_size(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert_eq!(p.format, DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert!(!is_hdr_with(p.format, false));
+        assert!(is_hdr_with(p.format, true));
+        assert_eq!(ffx_surface_format(p.format), Some(R10G10B10A2_UNORM));
+        assert_eq!(
+            transfer_and_luminance_with(p.format, false, 1000.0),
+            (TRANSFER_SRGB, [0.0, 0.0])
+        );
+        assert_eq!(
+            transfer_and_luminance_with(p.format, true, 1000.0),
+            (TRANSFER_PQ, [0.0, 1000.0])
+        );
+        assert!(p.key.is_none());
+        assert!(p.retry_after.is_none());
+        assert_eq!(p.next_id, 0);
+        assert_eq!(p.continuous, 0);
+        assert!(!p.logged);
+
+        // HDR10 -> scRGB float transition updates format and transfer again (always HDR).
+        p.key = Some(([2560, 1440], [1706, 960], HIGH_DYNAMIC_RANGE));
+        assert!(p.reset_for_format_or_size(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(p.format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert!(is_hdr_with(p.format, false));
+        assert!(is_hdr_with(p.format, true));
+        assert_eq!(ffx_surface_format(p.format), Some(RGBA16_FLOAT));
+        assert_eq!(
+            transfer_and_luminance_with(p.format, false, 1000.0),
+            (TRANSFER_SCRGB, [0.0, 80.0])
+        );
+        assert!(p.key.is_none());
     }
 }

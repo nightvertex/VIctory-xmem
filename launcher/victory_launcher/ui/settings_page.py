@@ -169,8 +169,8 @@ class SettingsPage(Gtk.Box):
 
         self._render_scale_banner = Adw.Banner(
             title=(
-                "Built-in Render Scale above 0.67 at 4K (3840×2160) exceeds the game's "
-                "2,199 MiB render-target heap — startup will use default 2/3 (2560×1440 internal)."
+                "Built-in Render Scale above 0.67 at 4K (3840×2160) automatically expands Pool 2 "
+                "and transient page budgets (recommended: 16 GiB+ VRAM)."
             ),
             button_label="Reset Render Scale",
             revealed=False,
@@ -179,12 +179,16 @@ class SettingsPage(Gtk.Box):
         self.append(self._render_scale_banner)
 
         self._hdr_banner = Adw.Banner(
-            title="Warning: HDR10 Output is currently broken — it prevents the game from booting and does not work.",
-            button_label="Turn Off HDR",
+            title=(
+                "HDR10 Output needs an HDR-capable surface: enable Native Wayland (VICTORY_WAYLAND=1) "
+                "on an HDR desktop, or enable Gamescope --hdr-enabled."
+            ),
+            button_label="Enable Native Wayland",
             revealed=False,
         )
-        self._hdr_banner.connect("button-clicked", self._on_disable_hdr)
+        self._hdr_banner.connect("button-clicked", self._on_enable_wayland_for_hdr)
         self.append(self._hdr_banner)
+        self._gamescope_hdr = False
 
         self._hwrt_banner = Adw.Banner(
             title=(
@@ -292,11 +296,16 @@ class SettingsPage(Gtk.Box):
         self._refresh_banners()
         self._refresh_unsaved_bar()
 
-    def _on_disable_hdr(self, _banner: Adw.Banner) -> None:
-        self._record_edit("VICTORY_HDR", None)
+    def _on_enable_wayland_for_hdr(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_WAYLAND", "1")
         self._rebuild_ui()
         self._refresh_banners()
         self._refresh_unsaved_bar()
+
+    def set_gamescope_hdr(self, enabled: bool) -> None:
+        """Record whether Gamescope is active with `--hdr-enabled`, so HDR banners stay accurate."""
+        self._gamescope_hdr = bool(enabled)
+        self._refresh_banners()
 
     def _on_enable_hwrt_reuse(self, _banner: Adw.Banner) -> None:
         self._record_edit("VICTORY_HW_RT_REUSE", "1")
@@ -328,8 +337,10 @@ class SettingsPage(Gtk.Box):
         output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
         console_val, _ = self._doc.effective_value("CONSOLE", pending=self._pending)
         fsr_val, _ = self._doc.effective_value("VICTORY_FSR", pending=self._pending)
+        xess_val, _ = self._doc.effective_value("VICTORY_XESS", pending=self._pending)
         render_scale_val, _ = self._doc.effective_value("VICTORY_RENDER_SCALE", pending=self._pending)
         hdr_val, _ = self._doc.effective_value("VICTORY_HDR", pending=self._pending)
+        wayland_val, _ = self._doc.effective_value("VICTORY_WAYLAND", pending=self._pending)
         hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
         hwrt_reuse_val, _ = self._doc.effective_value("VICTORY_HW_RT_REUSE", pending=self._pending)
 
@@ -349,18 +360,21 @@ class SettingsPage(Gtk.Box):
         )
         if need_scale_hint:
             fsr_on = (fsr_val or "").strip().lower() not in ("", "0", "off", "false", "none")
-            if fsr_on:
+            xess_on = (xess_val or "").strip().lower() not in ("", "0", "off", "false", "none")
+            if xess_on or fsr_on:
+                active_name = "Intel XeSS" if xess_on else "FSR 4"
                 self._render_scale_banner.set_title(
-                    "Built-in Render Scale above 0.67 has no effect while FSR 4 is active, and exceeds "
-                    "the 4K (3840×2160) render-target heap if FSR 4 DLLs are missing — reset to Default (2/3)."
+                    f"Built-in Render Scale has no effect while {active_name} is active; if its DLLs are "
+                    "missing, scales above 0.67 at 4K auto-expand Pool 2 (16 GiB+ VRAM recommended)."
                 )
             else:
                 self._render_scale_banner.set_title(
-                    "Built-in Render Scale above 0.67 at 4K (3840×2160) exceeds the game's 2,199 MiB "
-                    "render-target heap — startup will fall back to default 2/3 (2560×1440 internal)."
+                    "Built-in Render Scale above 0.67 at 4K (3840×2160) automatically expands Pool 2 "
+                    "and transient page budgets — 16 GiB+ VRAM is recommended for native 4K."
                 )
         self._render_scale_banner.set_revealed(need_scale_hint)
-        self._hdr_banner.set_revealed(hdr_val == "1")
+        wayland_on = (wayland_val or "").strip().lower() in ("1", "true", "yes", "on")
+        self._hdr_banner.set_revealed(hdr_val == "1" and not wayland_on and not self._gamescope_hdr)
 
         if hwrt_val == "1":
             if hwrt_reuse_val == "0":

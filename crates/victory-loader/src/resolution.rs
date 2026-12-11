@@ -60,17 +60,28 @@ pub(crate) const MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`], or any custom even `<w>x<h>`
+/// when `VICTORY_ULTRAWIDE=1`. `None` if `native` or invalid (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").unwrap_or_else(|_| "2560x1440".into());
     if spec.trim() == "native" {
         return None;
     }
-    let size = parse_output(&spec);
+    let size = parse_output(&spec).or_else(|| {
+        #[cfg(windows)]
+        {
+            crate::ultrawide::enabled()
+                .then(|| crate::ultrawide::parse_custom_output(&spec))
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    });
     if size.is_none() {
         eprintln!(
-            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160 (or custom <w>x<h> with VICTORY_ULTRAWIDE=1)"
         );
     }
     size
@@ -87,7 +98,7 @@ pub(crate) fn parse_output(spec: &str) -> Option<(u32, u32)> {
 /// Tested at 1.0 (run res-4); below 2/3 the title's largest render size
 /// (+0x94, max(2/3, scale)) stays at 2/3. `None` if unset or out of range
 /// (said why).
-pub(crate) fn asked_render_scale() -> Option<f32> {
+pub fn asked_render_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_RENDER_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
@@ -105,7 +116,7 @@ pub(crate) fn parse_render_scale(spec: &str) -> Option<f32> {
 
 /// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
 /// S). Crashed at 0.5 (run res-6); see the module's notes.
-pub(crate) fn asked_ffx_scale() -> Option<f32> {
+pub fn asked_ffx_scale() -> Option<f32> {
     let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
@@ -115,7 +126,7 @@ pub(crate) fn asked_ffx_scale() -> Option<f32> {
 }
 
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
-pub(crate) fn asked_upscaler() -> Option<u32> {
+pub fn asked_upscaler() -> Option<u32> {
     let spec = std::env::var("VICTORY_UPSCALER").ok()?;
     let kind = spec
         .trim()
@@ -189,6 +200,147 @@ pub(crate) const OWN_SCALE: Site = Site {
     what: "the title's own upscaler's render scale",
     bytes: &[0xc7, 0x81, 0x90, 0x00, 0x00, 0x00, 0xab, 0xaa, 0x2a, 0x3f],
 };
+
+/// Even in both directions: an odd render width puts purple speckles on the
+/// right half in the title's ray traced diffuse lighting (PengVIn `#1374`).
+/// For a wide output (`w*9 > h*16`), the width rounds down to a multiple of 16
+/// ([`WHOLE_TILES`]): its lighting works in 8-pixel tiles at half size, and a
+/// partial last column of tiles goes untraced.
+/// The title's own upscaler (+0x7e9440): width through rdx, height through r8.
+pub(crate) const OWN_SIZE: Site = Site {
+    at: 0x7e947b,
+    what: "the title's own upscaler's render size",
+    bytes: &[
+        0xc5, 0xfa, 0x2c, 0xc1, // vcvttss2si eax, xmm1
+        0xc5, 0xfa, 0x59, 0xc2, // vmulss xmm0, xmm0, xmm2
+        0x89, 0x02,             // mov [rdx], eax
+        0xc5, 0xfa, 0x2c, 0xc0, // vcvttss2si eax, xmm0
+        0x41, 0x89, 0x00,       // mov [r8], eax
+        0xc3,                   // ret
+    ],
+};
+
+/// FidelityFX's render size tail (+0x28ef6c8, inside +0x28ef680): width through
+/// rdi, height through rsi, then its epilogue. Must be applied AFTER
+/// [`FFX_SCALE`] (which leaves `+0x48..+0x62` untouched).
+pub(crate) const FSR_SIZE: Site = Site {
+    at: 0x28ef6c8,
+    what: "FidelityFX's render size",
+    bytes: &[
+        0xc5, 0xfa, 0x2c, 0xc1, // vcvttss2si eax, xmm1
+        0x89, 0x07,             // mov [rdi], eax
+        0xc5, 0xfa, 0x59, 0xc2, // vmulss xmm0, xmm0, xmm2
+        0xc5, 0xfa, 0x2c, 0xc0, // vcvttss2si eax, xmm0
+        0x89, 0x06,             // mov [rsi], eax
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 28h
+        0x5b, 0x5f, 0x5e, 0x41, 0x5e, // pop rbx; pop rdi; pop rsi; pop r14
+        0xc3,                   // ret
+    ],
+};
+
+pub(crate) const EVEN: u8 = 0xfe;
+pub(crate) const WHOLE_TILES: u8 = 0xf0;
+
+fn wide((w, h): (u32, u32)) -> bool {
+    u64::from(w) * 9 > u64::from(h) * 16
+}
+
+/// Inserts `and al, mask` after each `vcvttss2si eax, xmm*` (`c5 fa 2c ..`).
+/// The first conversion is width (`width_mask`), the second is height (`EVEN`).
+/// The stub reads nothing relative to RIP and ends with the title's own `ret`.
+pub(crate) fn render_size_stub(site: &Site, width_mask: u8) -> Vec<u8> {
+    let mut stub = Vec::with_capacity(site.bytes.len() + 4);
+    let mut mask = width_mask;
+    let mut i = 0;
+    while i < site.bytes.len() {
+        if site.bytes[i..].starts_with(&[0xc5, 0xfa, 0x2c]) && i + 4 <= site.bytes.len() {
+            stub.extend(&site.bytes[i..i + 4]);
+            stub.extend([0x24, mask]); // and al, mask
+            mask = EVEN;
+            i += 4;
+        } else {
+            stub.push(site.bytes[i]);
+            i += 1;
+        }
+    }
+    stub
+}
+
+/// Patches both upscalers' render-size tail functions so render width and
+/// height are always even (or width rounded down to 16 for wide outputs).
+/// Must run AFTER [`apply_asked`] / [`apply_output`] so `FFX_SCALE` matches
+/// before `FSR_SIZE` is overwritten.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its
+/// code yet.
+#[cfg(windows)]
+pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u32, u32)>) -> bool {
+    let sites = [&OWN_SIZE, &FSR_SIZE];
+    let width_mask = if output.is_some_and(wide) {
+        WHOLE_TILES
+    } else {
+        EVEN
+    };
+    for site in sites {
+        // SAFETY: the caller's promise.
+        let found = unsafe { matches(base, size, site) };
+        if found != Patched::Done {
+            tracing::warn!(
+                site = format_args!("{:#x}", site.at),
+                what = site.what,
+                ?found,
+                "render size: not kept even, the title's bytes there are not the ones expected (another build?)"
+            );
+            println!(
+                "render size: not kept even: {} at title+{:#x}: {found:?}",
+                site.what, site.at
+            );
+            return false;
+        }
+    }
+    for site in sites {
+        let at = base + site.at;
+        let jump = crate::near::place_near(
+            "render size kept even",
+            at,
+            &render_size_stub(site, width_mask),
+        )
+        .and_then(|stub| crate::near::jump(at, stub));
+        let Some(jump) = jump else {
+            tracing::warn!(
+                site = format_args!("{:#x}", site.at),
+                what = site.what,
+                "render size: not kept even, no memory for its stub within reach"
+            );
+            println!(
+                "render size: not kept even: no stub memory near {} at title+{:#x}",
+                site.what, site.at
+            );
+            return false;
+        };
+        // SAFETY: the caller's promise.
+        let done = unsafe { write(base, size, site, &jump) };
+        tracing::info!(
+            site = format_args!("{:#x}", site.at),
+            what = site.what,
+            width_mask = format_args!("{width_mask:#x}"),
+            ?done,
+            "render size: rounded down"
+        );
+        if done != Patched::Done {
+            return false;
+        }
+    }
+    if width_mask == WHOLE_TILES {
+        println!(
+            "render size: both upscalers' render width rounded down to a multiple of 16 (a wide output), the height to even"
+        );
+    } else {
+        println!("render size: both upscalers' render width and height rounded down to even");
+    }
+    true
+}
 
 /// FidelityFX's render size method, +0x28ef680, and its padding: the scale
 /// is 1.0 (+0x5fc6ed8) or, on Series S, 2/3 (+0x615d95c), loaded at +0x28
@@ -744,6 +896,39 @@ mod tests {
             pool_check_code(),
             [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
         );
+    }
+
+    #[test]
+    fn even_render_size_stubs_insert_masks_and_match_ffx_tail() {
+        // FSR_SIZE lives at +0x48 inside FFX_SCALE and must remain untouched
+        // after `ffx_scale_code` patches the scale loads so running
+        // `apply_even_render_size` after `apply_asked` always matches.
+        assert_eq!(FSR_SIZE.at, FFX_SCALE.at + 0x48);
+        assert_eq!(
+            &FFX_SCALE.bytes[0x48..0x48 + FSR_SIZE.bytes.len()],
+            FSR_SIZE.bytes
+        );
+        let patched_ffx = ffx_scale_code(0.75);
+        assert_eq!(
+            &patched_ffx[0x48..0x48 + FSR_SIZE.bytes.len()],
+            FSR_SIZE.bytes
+        );
+
+        let own_even = render_size_stub(&OWN_SIZE, EVEN);
+        assert_eq!(own_even.len(), OWN_SIZE.bytes.len() + 4);
+        assert_eq!(&own_even[0..6], &[0xc5, 0xfa, 0x2c, 0xc1, 0x24, EVEN]);
+        assert_eq!(&own_even[12..18], &[0xc5, 0xfa, 0x2c, 0xc0, 0x24, EVEN]);
+        assert_eq!(*own_even.last().unwrap(), 0xc3);
+
+        let fsr_wide = render_size_stub(&FSR_SIZE, WHOLE_TILES);
+        assert_eq!(fsr_wide.len(), FSR_SIZE.bytes.len() + 4);
+        assert_eq!(&fsr_wide[0..6], &[0xc5, 0xfa, 0x2c, 0xc1, 0x24, WHOLE_TILES]);
+        assert_eq!(&fsr_wide[12..18], &[0xc5, 0xfa, 0x2c, 0xc0, 0x24, EVEN]);
+        assert_eq!(*fsr_wide.last().unwrap(), 0xc3);
+
+        assert!(!wide((2560, 1440)));
+        assert!(!wide((3840, 2160)));
+        assert!(wide((3440, 1440)));
     }
 
     #[cfg(windows)]

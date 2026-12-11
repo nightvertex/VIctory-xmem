@@ -62,6 +62,98 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The build of the translator.
 pub(crate) const SOURCE: &str = victory_shader::emit::SOURCE;
 
+/// File inside the shader cache directory recording verified full
+/// `victory shaders` runs per `(source_hash, hwrt_mode)` so tools can detect
+/// coexisting multi-branch shader sets without relying on VSH2 file mtimes.
+const TRANSLATED_SETS: &str = ".translated-sets";
+const MAX_TRANSLATED_SETS: usize = 32;
+
+/// Current hardware ray-tracing shader mode tag for cache metadata.
+pub fn hwrt_mode_tag() -> &'static str {
+    if !victory_shader::emit::hw_rt() {
+        "std"
+    } else if victory_shader::emit::hw_rt_lift() {
+        "hwrt"
+    } else {
+        "hwrt-nolift"
+    }
+}
+
+/// Records that `victory shaders` completed a pass of `count` cached shaders
+/// for the current translator build and HWRT mode in the active shader cache
+/// directory.
+pub fn mark_precompile_complete(count: usize) {
+    if count == 0 {
+        return;
+    }
+    let Some(dir) = DIR.get() else {
+        return;
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Err(err) = record_translated_set(
+        dir,
+        SOURCE,
+        hwrt_mode_tag(),
+        victory_shader::TRANSLATOR_VERSION,
+        victory_shader::FORK_TRANSLATOR_REVISION,
+        victory_shader::emit::RECORDS_REVISION,
+        count,
+        now_secs,
+    ) {
+        tracing::warn!(error = %err, "could not write shader cache completion marker");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_translated_set(
+    dir: &std::path::Path,
+    source: &str,
+    mode: &str,
+    translator_version: u32,
+    fork_revision: u32,
+    records_revision: u32,
+    count: usize,
+    now_secs: u64,
+) -> std::io::Result<()> {
+    let dest = dir.join(TRANSLATED_SETS);
+    let mut kept: Vec<String> = Vec::new();
+    if let Ok(existing) = std::fs::read_to_string(&dest) {
+        for line in existing.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut fields = trimmed.split_whitespace();
+            let (Some(ver), Some(src), Some(m)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if ver != "v1" || (src == source && m == mode) {
+                continue;
+            }
+            kept.push(trimmed.to_owned());
+        }
+    }
+    kept.push(format!(
+        "v1 {source} {mode} {translator_version} {fork_revision} {records_revision} {count} {now_secs}"
+    ));
+    if kept.len() > MAX_TRANSLATED_SETS {
+        let drop_n = kept.len() - MAX_TRANSLATED_SETS;
+        kept.drain(..drop_n);
+    }
+    let body = kept.join("\n") + "\n";
+    let tmp = dir.join(format!("{TRANSLATED_SETS}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &body)?;
+    if std::fs::rename(&tmp, &dest).is_err() {
+        let write_res = std::fs::write(&dest, &body);
+        let _ = std::fs::remove_file(&tmp);
+        write_res?;
+    }
+    Ok(())
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir.clone()) {
@@ -349,6 +441,13 @@ fn encode_ray_queries(out: &mut Vec<u8>, q: &RayQueries) {
 
 fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     let mut key = *build;
+    if let Some(revision) = victory_shader::emit::cascade_tiles::revision(container) {
+        key = blake3::derive_key(revision, &key);
+    }
+    if victory_shader::emit::hw_rt() && victory_shader::emit::hwrt_callbacks::applies_to(container)
+    {
+        key = blake3::derive_key(victory_shader::emit::hwrt_callbacks::REVISION, &key);
+    }
     if victory_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::shadow_mask::REVISION, build);
     }
@@ -903,5 +1002,34 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s > stale && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    #[test]
+    fn translated_sets_marker_preserves_multiple_branches_and_deduplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let unstable_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        record_translated_set(dir.path(), main_hash, "hwrt", 20, 15, 10, 26062, 1000).unwrap();
+        record_translated_set(dir.path(), unstable_hash, "hwrt", 20, 20, 10, 26100, 2000).unwrap();
+        record_translated_set(dir.path(), main_hash, "std", 20, 15, 10, 26062, 2500).unwrap();
+        // Re-running main hwrt updates its entry in place without dropping unstable or std.
+        record_translated_set(dir.path(), main_hash, "hwrt", 20, 15, 10, 26065, 3000).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join(TRANSLATED_SETS)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            format!("v1 {unstable_hash} hwrt 20 20 10 26100 2000")
+        );
+        assert_eq!(
+            lines[1],
+            format!("v1 {main_hash} std 20 15 10 26062 2500")
+        );
+        assert_eq!(
+            lines[2],
+            format!("v1 {main_hash} hwrt 20 15 10 26065 3000")
+        );
     }
 }

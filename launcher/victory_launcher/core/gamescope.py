@@ -186,8 +186,8 @@ PRESETS: tuple[Preset, ...] = (
     ),
     Preset(
         "hdr",
-        "HDR Fullscreen (Broken)",
-        "Warning: HDR is currently broken — it does not work and prevents the game from booting.",
+        "HDR + VRR Fullscreen",
+        "Fullscreen with --hdr-enabled and --adaptive-sync (pair with VICTORY_HDR=1 in Game Settings).",
         {"window_mode": "fullscreen", "output_resolution": "auto", "game_resolution": "match",
          "refresh_rate": "auto", "hdr": True, "adaptive_sync": True},
     ),

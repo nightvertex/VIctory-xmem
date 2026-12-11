@@ -13,7 +13,7 @@ MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
 # the hash of the Mesa version and the patch's parts that reach a compiled
 # shader. step_mesa stops when the hash no longer matches: give a new id (any
 # 40 hex digits) with the hash it prints, and the pipelines are made again.
-RADV_BUILD_ID=(a19ed42147af4601279033db96860372bbd23e81 fcfd0d2d512d5819)
+RADV_BUILD_ID=(f48b5c0d2a13e9765f0b42d8c9e5137a02f6b9d4 01b6833579ba5891)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -23,6 +23,7 @@ D3DCOMPILER=(https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e
 FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace)
 FSR4_FG=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6)
 FSR4_DRIVER=(https://loathingKernel.github.io/proton-upscalers/amdxcffx64_v4.1.1_398EA93C15D554EFB7ECE1F4CD057554.xz 4e7dc37aebea3a90e3d3cc43e24cb2b54176b2535315f20dbe63b3b7cfc56b1e)
+XESS=(https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll 251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7)
 
 logged() {
   local log=$deps/$1.log
@@ -255,7 +256,9 @@ radv_compiler() {
       --src-prefix=a/ --dst-prefix=b/ -U3 --diff-algorithm=myers --indent-heuristic \
       HEAD -- . ':!src/amd/vulkan/winsys' ':!src/amd/vulkan/radv_device_memory.c' \
       ':!src/amd/vulkan/radv_radeon_winsys.h' ':!src/amd/vulkan/radv_um.h' \
-      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h'
+      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h' \
+      ':!src/amd/vulkan/meta/radv_meta_buffer.c' ':!src/amd/vulkan/radv_query.c' \
+      ':!src/amd/vulkan/radv_queue.c'
   } | sha256sum | cut -c1-16
 }
 
@@ -272,9 +275,10 @@ step_mesa() {
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
-      -Dvideo-codecs= -Dvulkan-layers= -Dtools=
+      -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Dvalgrind=disabled
   fi
-  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}"
+  # Release builds do not need optional Valgrind instrumentation; reset stale build caches too.
+  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}" -Dvalgrind=disabled
   echo "building mesa"
   logged mesa meson install -C "$b"
   if [ -f "$deps/mesa/.git/um-stamp" ]; then
@@ -384,13 +388,17 @@ step_fsr4() {
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
+step_xess() {
+  fetch "${XESS[@]}" "$deps/xess/libxess.dll"
+}
+
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
 if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess]..."; exit 1;;
   esac
 done

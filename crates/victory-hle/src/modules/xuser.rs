@@ -267,9 +267,11 @@ extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Hand
     USER_NOT_FOUND
 }
 
+extern "system" fn missing_void(_: This) {}
+
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
 // the UTF-16 token calls, issue resolution.
-static VTABLE: Methods<35> = Methods([
+static VTABLE: Methods<47> = Methods([
     missing::<0> as *const (),             // 0x00 QueryInterface
     add_ref as *const (),                  // 0x08 AddRef
     add_ref as *const (),                  // 0x10 Release: the object is static
@@ -305,6 +307,18 @@ static VTABLE: Methods<35> = Methods([
     missing::<32> as *const (),            // 0x100 result
     register as *const (),                 // 0x108 change event
     unregister as *const (),               // 0x110
+    missing::<35> as *const (),
+    missing_void as *const (), // XUserCloseSignOutDeferralHandle returns void
+    missing::<37> as *const (),
+    missing::<38> as *const (),
+    missing::<39> as *const (),
+    missing::<40> as *const (),
+    missing::<41> as *const (),
+    missing::<42> as *const (),
+    missing::<43> as *const (),
+    missing::<44> as *const (),
+    missing::<45> as *const (),
+    missing::<46> as *const (),
 ]);
 
 static GAMERTAG_VTABLE: Methods<4> = Methods([

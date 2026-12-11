@@ -1058,7 +1058,7 @@ impl Module {
         w.exit();
         // The metadata kinds an LLVM 3.7 module declares, as DXC writes them.
         w.enter(METADATA_BLOCK, 3);
-        for (id, kind) in [
+        let mut md_kinds: Vec<&str> = vec![
             "dbg",
             "tbaa",
             "prof",
@@ -1073,12 +1073,14 @@ impl Module {
             "nonnull",
             "dereferenceable",
             "dereferenceable_or_null",
-        ]
-        .into_iter()
+        ];
         // Only in a module that uses it: the others stay as they were.
-        .chain(self.precise_md.map(|_| "dx.precise"))
-        .enumerate()
-        {
+        let precise_kind = self.precise_md.map(|_| {
+            let id = md_kinds.len() as u64;
+            md_kinds.push("dx.precise");
+            id
+        });
+        for (id, kind) in md_kinds.into_iter().enumerate() {
             let mut r = vec![id as u64];
             r.extend(chars(kind));
             w.record(6, &r);
@@ -1103,7 +1105,8 @@ impl Module {
         // terminators too: what a metadata attachment names its call by.
         let mut nth = 0u64;
         let mut precise: Vec<u64> = Vec::new();
-        for b in layout.iter().map(|&b| &self.blocks[b]) {
+        for &blk_idx in &layout {
+            let b = &self.blocks[blk_idx];
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
                 let rel = |v: V| {
@@ -1177,8 +1180,9 @@ impl Module {
                 }
                 nth += 1;
             }
+            let term = b.term.expect("unterminated block");
             nth += 1;
-            match b.term.expect("unterminated block") {
+            match term {
                 Term::Ret => w.record(10, &[]),
                 Term::Br(t) => w.record(11, &[target(t)]),
                 Term::CondBr(c, t, f) => {
@@ -1188,12 +1192,12 @@ impl Module {
                 }
             }
         }
-        if let Some(node) = self.precise_md.filter(|_| !precise.is_empty()) {
-            // The kind after the fourteen LLVM declares (the list above).
-            const DX_PRECISE: u64 = 14;
+        if let (Some(node), Some(kind_id)) = (self.precise_md, precise_kind)
+            && !precise.is_empty()
+        {
             w.enter(METADATA_ATTACHMENT_BLOCK, 3);
             for at in precise {
-                w.record(11, &[at, DX_PRECISE, u64::from(node.0)]);
+                w.record(11, &[at, kind_id, u64::from(node.0)]);
             }
             w.exit();
         }

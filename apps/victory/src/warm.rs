@@ -26,6 +26,11 @@ const SLOW_MS: f64 = 1000.0;
 
 const REFUSED_RUNS: usize = 2;
 
+/// Number of compiler-ending worker crashes on the same `(revision, key)`
+/// across runs before permanently poisoning the pipeline in `warm-bad.txt`
+/// (matching PengVIn's 3-strike poison rule).
+const POISON_STRIKES: usize = 3;
+
 fn refusals<'a>(listed: &'a str, revision: &str) -> HashMap<&'a str, usize> {
     let mut runs = HashMap::new();
     for line in listed.lines() {
@@ -38,6 +43,77 @@ fn refusals<'a>(listed: &'a str, revision: &str) -> HashMap<&'a str, usize> {
     runs
 }
 
+fn parse_strikes(listed: &str, revision: &str) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for line in listed.lines() {
+        let mut parts = line.split_ascii_whitespace();
+        let Some(op) = parts.next() else { continue };
+        let Some(rev) = parts.next() else { continue };
+        let Some(key) = parts.next() else { continue };
+        if rev != revision {
+            continue;
+        }
+        match op {
+            "strike" => *counts.entry(key.to_owned()).or_default() += 1,
+            "clear" => {
+                counts.remove(key);
+            }
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn collect_early<'a>(disk: &'a str, seed: &'a str) -> HashSet<&'a str> {
+    disk.lines()
+        .chain(seed.lines())
+        .map(str::trim)
+        .filter(|k| k.len() == 32 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_pipelines(
+    keys: &[String],
+    revised: &HashSet<usize>,
+    native: Option<&HashSet<String>>,
+    done: &HashSet<(&str, &str)>,
+    bad: &HashSet<&str>,
+    given_up: &HashSet<&str>,
+    early: &HashSet<&str>,
+    fingerprint: &str,
+    revision: &str,
+    again: bool,
+    used: bool,
+) -> Vec<usize> {
+    let filter_early = used && !early.is_empty();
+    let mut selected: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            if bad.contains(key) || given_up.contains(key) {
+                return false;
+            }
+            if filter_early && !early.contains(key) {
+                return false;
+            }
+            if let Some(native) = native {
+                again
+                    || !native.contains(key)
+                    || (revised.contains(&n) && !done.contains(&(revision, key)))
+            } else {
+                let stamp = if revised.contains(&n) {
+                    revision
+                } else {
+                    fingerprint
+                };
+                again || !done.contains(&(stamp, key))
+            }
+        })
+        .collect();
+    selected.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    selected
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -48,8 +124,10 @@ pub fn run(
     limit: Option<usize>,
     again: bool,
     used: bool,
+    all_flag: bool,
     these: Option<String>,
 ) -> Result<()> {
+    let used = used && !all_flag;
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
@@ -65,12 +143,18 @@ pub fn run(
     let native = Some(known::artifacts(&dir));
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
+    let state_file = dir.join("warm-state.txt");
     let refused_file = dir.join("warm-refused.txt");
     let (keys, revised) = known::warm_catalog(&dir);
     if limit.is_none() && !keys.is_empty() {
         known::repair_shaders(&dir, jobs)?;
     }
-    let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
+    let revision = format!(
+        "{fingerprint}/{}+{}+{}",
+        known::SHADOW_REVISION,
+        victory_shader::emit::cascade_tiles::WARM_REVISION,
+        victory_shader::emit::hwrt_callbacks::REVISION
+    );
     let stamp = |n: usize| {
         if revised.contains(&n) {
             &revision
@@ -89,34 +173,43 @@ pub fn run(
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
     let bad: HashSet<&str> = bad.lines().filter_map(known::bad_line_key).collect();
+    let state_before = std::fs::read_to_string(&state_file).unwrap_or_default();
+    let strikes = Mutex::new(parse_strikes(&state_before, &revision));
     let refused_before = std::fs::read_to_string(&refused_file).unwrap_or_default();
     let given_up: HashSet<&str> = refusals(&refused_before, &revision)
         .into_iter()
         .filter(|&(_, runs)| runs >= REFUSED_RUNS)
         .map(|(key, _)| key)
         .collect();
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
+    let early_disk = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early = collect_early(&early_disk, known::seed_early_text());
+    let filter_early = used && !early.is_empty();
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            if bad.contains(key) || given_up.contains(key) {
-                return false;
-            }
-            if let Some(native) = &native {
-                !native.contains(key)
-            } else {
-                (again || !done.contains(&(stamp(n).as_str(), key)))
-                    && (!used || early.contains(key))
-            }
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let mut all = select_pipelines(
+        &keys,
+        &revised,
+        native.as_ref(),
+        &done,
+        &bad,
+        &given_up,
+        &early,
+        &fingerprint,
+        &revision,
+        again,
+        used,
+    );
     all.truncate(limit.unwrap_or(usize::MAX));
     let jobs = jobs.unwrap_or_else(known::preparation_jobs).max(1);
+    let scope_note = if filter_early {
+        format!(
+            "early subset ({} matching)",
+            keys.iter().filter(|k| early.contains(k.as_str())).count()
+        )
+    } else {
+        "full catalog".to_owned()
+    };
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
+        "{} pipelines known ({scope_note}), {} made before ({fingerprint}), {} bad, {} refused by the host; {} to make, {jobs} processes",
         keys.len(),
         native.as_ref().map_or_else(
             || keys
@@ -151,6 +244,12 @@ pub fn run(
             .append(true)
             .open(&bad_file)?,
     );
+    let state_out = Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&state_file)?,
+    );
     let refused_out = Mutex::new(
         std::fs::OpenOptions::new()
             .create(true)
@@ -178,21 +277,38 @@ pub fn run(
                 println!("{count} of {}, {:.0} s", all.len(), elapsed.as_secs_f64());
             }
             drop(state);
+            if there && lock(&strikes).remove(&keys[n]).is_some() {
+                let _ = writeln!(lock(&state_out), "clear {revision} {}", keys[n]);
+            }
             if !there {
                 let _ = writeln!(lock(&refused_out), "{revision} {}", keys[n]);
             }
-            if native.is_none() {
+            if native.is_none() || (there && revised.contains(&n)) {
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
             // The title leaves out what `warm-bad.txt` names for good, so only
-            // a crash or a hang goes there. A worker that ended with an
-            // ordinary exit code did not crash the compiler: the title makes
-            // that pipeline itself, under its own crash guard.
+            // a crash or a hang counts toward poisoning. After `POISON_STRIKES`
+            // compiler-ending crashes across runs on the same `(revision, key)`,
+            // promote it to `warm-bad.txt`; earlier strikes are recorded in
+            // `warm-state.txt` so transient failures can recover on resume.
             if known::ends_compiler(&why) {
-                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                let count = {
+                    let mut map = lock(&strikes);
+                    let entry = map.entry(keys[n].clone()).or_default();
+                    *entry += 1;
+                    *entry
+                };
+                let _ = writeln!(lock(&state_out), "strike {revision} {} {why}", keys[n]);
+                if count >= POISON_STRIKES {
+                    println!(
+                        "pipeline {n} {}: poisoned after {count} compiler crashes",
+                        keys[n]
+                    );
+                    let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                }
             }
             lock(&state).2 += 1;
         },
@@ -228,10 +344,15 @@ pub fn run(
             .collect();
         let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
         let refused_now = refusals(&refused_now, &revision);
-        let absent: Vec<&str> = keys
+        let target_keys: Vec<&str> = keys
             .iter()
             .map(String::as_str)
-            .filter(|k| !durable.contains(*k) && !bad_now.contains(k))
+            .filter(|k| !filter_early || early.contains(*k))
+            .collect();
+        let absent: Vec<&str> = target_keys
+            .iter()
+            .copied()
+            .filter(|k| !durable.contains(*k) && !bad_now.contains(*k))
             .collect();
         let missing = absent
             .iter()
@@ -241,14 +362,28 @@ pub fn run(
             missing == 0 || limit.is_some(),
             "{missing} native pipelines still missing; rerun play to resume"
         );
-        println!(
-            "{} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
-            keys.iter().filter(|k| durable.contains(k.as_str())).count(),
-            keys.len(),
-            bad_now.len(),
-            absent.len() - missing
-        );
-        if missing == 0 && limit.is_none() {
+        let total_on_disk = keys.iter().filter(|k| durable.contains(k.as_str())).count();
+        if filter_early {
+            let early_on_disk = target_keys
+                .iter()
+                .filter(|k| durable.contains(**k))
+                .count();
+            println!(
+                "{early_on_disk} of {} early native pipelines on disk ({total_on_disk} of {} total; {} skipped as bad/hung, {} refused by the host)",
+                target_keys.len(),
+                keys.len(),
+                bad_now.len(),
+                absent.len() - missing
+            );
+        } else {
+            println!(
+                "{total_on_disk} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
+                keys.len(),
+                bad_now.len(),
+                absent.len() - missing
+            );
+        }
+        if !filter_early && missing == 0 && limit.is_none() {
             prune_sets(&dir);
         }
     }
@@ -448,6 +583,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     Command::new(&exe)
         .args(["warm", "--these", &list.join(",")])
+        .env("VICTORY_WARM_WORKER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -709,5 +845,128 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn select_pipelines_honors_used_and_again_with_native_artifacts() {
+        let keys = vec![
+            "00000000000000000000000000000001".to_owned(),
+            "00000000000000000000000000000002".to_owned(),
+            "00000000000000000000000000000003".to_owned(),
+            "00000000000000000000000000000004".to_owned(),
+        ];
+        let mut native = HashSet::new();
+        native.insert(keys[0].clone()); // already on disk
+        let mut early = HashSet::new();
+        early.insert(keys[0].as_str());
+        early.insert(keys[1].as_str());
+        let revised = HashSet::new();
+        let done = HashSet::new();
+        let bad = HashSet::new();
+        let given_up = HashSet::new();
+
+        // --used with non-empty early only builds missing early keys (key 1, not 2 or 3).
+        assert_eq!(
+            select_pipelines(
+                &keys,
+                &revised,
+                Some(&native),
+                &done,
+                &bad,
+                &given_up,
+                &early,
+                "fp",
+                "rev",
+                false,
+                true,
+            ),
+            vec![1]
+        );
+        // --used --again rebuilds all early keys even when native has them (keys 0 and 1).
+        assert_eq!(
+            select_pipelines(
+                &keys,
+                &revised,
+                Some(&native),
+                &done,
+                &bad,
+                &given_up,
+                &early,
+                "fp",
+                "rev",
+                true,
+                true,
+            ),
+            vec![0, 1]
+        );
+        // --used with empty early falls back cleanly to all missing keys (1, 2, 3).
+        let empty = HashSet::new();
+        assert_eq!(
+            select_pipelines(
+                &keys,
+                &revised,
+                Some(&native),
+                &done,
+                &bad,
+                &given_up,
+                &empty,
+                "fp",
+                "rev",
+                false,
+                true,
+            ),
+            vec![1, 2, 3]
+        );
+        // --all (used=false) builds missing keys, placing early keys first.
+        assert_eq!(
+            select_pipelines(
+                &keys,
+                &revised,
+                Some(&native),
+                &done,
+                &bad,
+                &given_up,
+                &early,
+                "fp",
+                "rev",
+                false,
+                false,
+            ),
+            vec![1, 2, 3]
+        );
+        // Targeted revised key rebuilds even when native has it unless done for revision.
+        let mut rev = HashSet::new();
+        rev.insert(0);
+        assert_eq!(
+            select_pipelines(
+                &keys,
+                &rev,
+                Some(&native),
+                &done,
+                &bad,
+                &given_up,
+                &early,
+                "fp",
+                "rev",
+                false,
+                true,
+            ),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn strikes_accumulate_per_revision_and_clear_on_success() {
+        let log = "\
+strike rev1 k1 exit code: 0xc0000005\n\
+strike rev1 k1 exit code: 0xc0000005\n\
+strike rev1 k2 unresponsive for 45 s\n\
+clear rev1 k2\n\
+strike rev2 k1 exit code: 0xc0000005\n";
+        let s1 = parse_strikes(log, "rev1");
+        assert_eq!(s1.get("k1"), Some(&2));
+        assert_eq!(s1.get("k2"), None);
+        let s2 = parse_strikes(log, "rev2");
+        assert_eq!(s2.get("k1"), Some(&1));
     }
 }

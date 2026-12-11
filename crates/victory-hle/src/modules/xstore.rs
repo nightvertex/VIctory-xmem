@@ -333,7 +333,7 @@ extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> b
     true
 }
 
-static VTABLE: Methods<77> = Methods([
+static VTABLE: Methods<92> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -411,6 +411,21 @@ static VTABLE: Methods<77> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
     status as *const (),                     // 0x260
+    missing::<77> as *const (),
+    missing::<78> as *const (),
+    missing::<79> as *const (),
+    missing::<80> as *const (),
+    missing::<81> as *const (),
+    missing::<82> as *const (),
+    missing::<83> as *const (),
+    missing::<84> as *const (),
+    missing::<85> as *const (),
+    missing::<86> as *const (),
+    missing::<87> as *const (),
+    missing::<88> as *const (),
+    missing::<89> as *const (),
+    missing::<90> as *const (),
+    missing::<91> as *const (),
 ]);
 
 #[cfg(test)]

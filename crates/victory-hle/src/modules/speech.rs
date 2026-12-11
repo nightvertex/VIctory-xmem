@@ -95,7 +95,7 @@ extern "system" fn stream_data(
     S_OK
 }
 
-static VTABLE: Methods<22> = Methods([
+static VTABLE: Methods<30> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -118,6 +118,14 @@ static VTABLE: Methods<22> = Methods([
     missing::<19> as *const (),     // 0x98
     missing::<20> as *const (),     // 0xa0
     create_stream as *const (),     // 0xa8 from SSML
+    missing::<22> as *const (),
+    missing::<23> as *const (),
+    missing::<24> as *const (),
+    missing::<25> as *const (),
+    missing::<26> as *const (),
+    missing::<27> as *const (),
+    missing::<28> as *const (),
+    missing::<29> as *const (),
 ]);
 
 #[cfg(test)]

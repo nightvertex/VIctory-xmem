@@ -173,6 +173,7 @@ fn store() -> Option<&'static SyncSender<Job>> {
             std::thread::Builder::new()
                 .name("victory-pipeline-store".into())
                 .spawn(move || {
+                    crate::cores::pin_background_worker("victory-pipeline-store");
                     crate::cores::set_background_priority(true);
                     for job in rx {
                         match job {
@@ -325,6 +326,21 @@ pub(super) fn pipeline(
             return Ok(pso);
         }
     }
+    if LIVE.get() {
+        if let Some(bytes) = preload::take(&key, name)
+            && let Ok(pso) = create(D3D12_CACHED_PIPELINE_STATE {
+                pCachedBlob: bytes.as_ptr().cast(),
+                CachedBlobSizeInBytes: bytes.len(),
+            })
+        {
+            let n = RESTORED.fetch_add(1, Ordering::Relaxed) + 1;
+            super::library::LOADED.fetch_add(1, Ordering::Relaxed);
+            if n.is_power_of_two() {
+                tracing::info!(n, "native pipelines restored");
+            }
+            return Ok(pso);
+        }
+    }
     if let Ok(file) = std::fs::read(&path) {
         if let Some(pso) = load(&file) {
             let n = RESTORED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -360,7 +376,10 @@ pub(super) fn pipeline(
     if LIVE.get() {
         tracing::warn!(name, file = %path.display(), "native pipeline missed at first use");
     }
-    let pso = create(Default::default())?;
+    let pso = {
+        let _heavy = super::make::acquire_heavy_compile();
+        create(Default::default())?
+    };
     let blob = unsafe { pso.GetCachedBlob()? };
     let len = unsafe { blob.GetBufferSize() };
     if len == 0 {
@@ -404,10 +423,244 @@ fn default_jobs(cpus: usize, memory: usize) -> usize {
     memory.min(cpus / 2).clamp(1, 16)
 }
 
+pub(super) fn start_preload() {
+    preload::start();
+}
+
+pub(super) fn trim_preloaded() {
+    preload::trim();
+}
+
+mod preload {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    const PRELOAD_CAP: u64 = 256 << 20;
+    const PRELOAD_MAX_KEYS: usize = 16_384;
+    const PRELOAD_QUIET_MS: u64 = 60_000;
+
+    #[derive(Default)]
+    struct State {
+        blobs: HashMap<String, (String, Vec<u8>)>,
+        consumed: HashSet<String>,
+        bytes: u64,
+        finished: bool,
+        trimmed: bool,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+    static STARTED: OnceLock<()> = OnceLock::new();
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    static MISSED: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn cap_for_ram(avail_ram: Option<u64>) -> u64 {
+        match avail_ram {
+            Some(b) if b < (3 << 30) => 0,
+            Some(b) if b < (6 << 30) => 64 << 20,
+            _ => PRELOAD_CAP,
+        }
+    }
+
+    fn valid_key(line: &str) -> Option<&str> {
+        let k = line.trim();
+        (k.len() == 32 && k.bytes().all(|c| c.is_ascii_hexdigit())).then_some(k)
+    }
+
+    pub(super) fn collect_keys(dir: &Path) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::new();
+        let mut push = |key: &str| {
+            if ordered.len() < PRELOAD_MAX_KEYS && seen.insert(key.to_owned()) {
+                ordered.push(key.to_owned());
+            }
+        };
+        for file in [super::super::library::order_file(), "early-pipelines.txt"] {
+            if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
+                for key in text.lines().filter_map(valid_key) {
+                    push(key);
+                }
+            }
+        }
+        for key in super::super::library::seed_early_keys() {
+            push(key);
+        }
+        ordered
+    }
+
+    pub(super) fn parse_blob(raw: &[u8]) -> Option<(String, Vec<u8>)> {
+        if raw.len() <= 64 {
+            return None;
+        }
+        let name = std::str::from_utf8(&raw[..32]).ok()?;
+        let body = &raw[64..];
+        if raw[32..64] != *blake3::hash(body).as_bytes() {
+            return None;
+        }
+        Some((name.to_owned(), body.to_vec()))
+    }
+
+    pub(super) fn start() {
+        if std::env::var_os("VICTORY_WARM_WORKER").is_some() {
+            return;
+        }
+        if std::env::var_os("VICTORY_PSO_PRELOAD").is_some_and(|v| v == "0") {
+            return;
+        }
+        let Some(dir) = super::super::library::folder() else {
+            return;
+        };
+        let cap = cap_for_ram(crate::host::available_physical_ram());
+        if cap == 0 || STARTED.set(()).is_err() {
+            return;
+        }
+        let cache_root = super::root(&dir);
+        if !cache_root.is_dir() {
+            return;
+        }
+        {
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(State::default());
+        }
+        ENABLED.store(true, Ordering::Release);
+        LAST_ACTIVITY_MS.store(crate::host::now_ms(), Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name("victory-pso-preload".into())
+            .spawn(move || run(dir, cache_root, cap));
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "native pipelines: no thread to preload with");
+            ENABLED.store(false, Ordering::Release);
+        }
+    }
+
+    fn run(dir: PathBuf, cache_root: PathBuf, cap: u64) {
+        crate::cores::pin_background_worker("victory-pso-preload");
+        crate::cores::set_background_priority(true);
+        let started = std::time::Instant::now();
+        let keys = collect_keys(&dir);
+        let (mut read, mut bytes) = (0u64, 0u64);
+        for key in &keys {
+            if bytes >= cap || crate::host::shared_memory_pressed() {
+                break;
+            }
+            {
+                let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(st) = guard.as_ref() else { break };
+                if st.trimmed {
+                    break;
+                }
+                if st.consumed.contains(key) {
+                    continue;
+                }
+            }
+            let pso_path = cache_root.join(&key[..2]).join(format!("{key}.pso"));
+            let Ok(raw) = std::fs::read(&pso_path) else {
+                continue;
+            };
+            let Some((name, blob)) = parse_blob(&raw) else {
+                continue;
+            };
+            let len = blob.len() as u64;
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = guard.as_mut() else { break };
+            if st.trimmed {
+                break;
+            }
+            if !st.consumed.contains(key) && st.bytes.saturating_add(len) <= cap {
+                st.bytes += len;
+                bytes += len;
+                read += 1;
+                st.blobs.insert(key.clone(), (name, blob));
+            }
+        }
+        {
+            let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(st) = guard.as_mut() {
+                st.finished = true;
+            }
+        }
+        LAST_ACTIVITY_MS.store(crate::host::now_ms(), Ordering::Relaxed);
+        tracing::info!(
+            listed = keys.len(),
+            read,
+            mb = bytes >> 20,
+            ms = started.elapsed().as_millis() as u64,
+            "native pipelines: preloaded into RAM"
+        );
+    }
+
+    pub(super) fn take(key: &str, expected_name: &str) -> Option<Vec<u8>> {
+        if !ENABLED.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.as_mut()?;
+        if st.trimmed {
+            return None;
+        }
+        if !st.finished {
+            st.consumed.insert(key.to_owned());
+        }
+        if let Some((saved_name, blob)) = st.blobs.remove(key) {
+            st.bytes = st.bytes.saturating_sub(blob.len() as u64);
+            LAST_ACTIVITY_MS.store(crate::host::now_ms(), Ordering::Relaxed);
+            if saved_name == expected_name {
+                TAKEN.fetch_add(1, Ordering::Relaxed);
+                return Some(blob);
+            }
+        }
+        MISSED.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    pub(super) fn trim() {
+        if !ENABLED.load(Ordering::Acquire) {
+            return;
+        }
+        let pressed = crate::host::shared_memory_pressed();
+        let now = crate::host::now_ms();
+        let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(st) = guard.as_mut() else {
+            return;
+        };
+        if st.trimmed {
+            return;
+        }
+        if !pressed && (!st.finished || now < last.saturating_add(PRELOAD_QUIET_MS)) {
+            return;
+        }
+        let left = st.blobs.len();
+        let bytes = st.bytes;
+        st.blobs.clear();
+        st.blobs.shrink_to_fit();
+        st.consumed.clear();
+        st.consumed.shrink_to_fit();
+        st.bytes = 0;
+        st.trimmed = true;
+        ENABLED.store(false, Ordering::Release);
+        tracing::info!(
+            taken = TAKEN.load(Ordering::Relaxed),
+            missed = MISSED.load(Ordering::Relaxed),
+            released = left,
+            mb = bytes >> 20,
+            pressed,
+            "native pipelines: released remaining preloaded blobs"
+        );
+    }
+}
+
 pub(super) fn warm() -> io::Result<()> {
     let jobs = jobs();
+    let mode_flag = if std::env::var("VICTORY_WARM").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))
+    {
+        "--all"
+    } else {
+        "--used"
+    };
     let status = std::process::Command::new(std::env::current_exe()?)
-        .args(["warm", "--jobs", &jobs.to_string()])
+        .args(["warm", mode_flag, "--jobs", &jobs.to_string()])
         .status()?;
     if status.success() {
         Ok(())
@@ -421,6 +674,57 @@ pub(super) fn warm() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::default_jobs;
+    use super::preload;
+
+    #[test]
+    fn preload_cap_scales_with_available_ram() {
+        assert_eq!(preload::cap_for_ram(Some(2 << 30)), 0);
+        assert_eq!(preload::cap_for_ram(Some(4 << 30)), 64 << 20);
+        assert_eq!(preload::cap_for_ram(Some(16 << 30)), 256 << 20);
+        assert_eq!(preload::cap_for_ram(None), 256 << 20);
+    }
+
+    #[test]
+    fn preload_parse_blob_validates_name_and_hash() {
+        let name = "0123456789abcdef0123456789abcdef";
+        let payload = b"compiled-pso-bytes";
+        let mut raw = Vec::new();
+        raw.extend_from_slice(name.as_bytes());
+        raw.extend_from_slice(blake3::hash(payload).as_bytes());
+        raw.extend_from_slice(payload);
+        assert_eq!(
+            preload::parse_blob(&raw),
+            Some((name.to_owned(), payload.to_vec()))
+        );
+        // Corrupted payload byte is rejected.
+        let mut bad = raw.clone();
+        *bad.last_mut().unwrap() ^= 0xff;
+        assert_eq!(preload::parse_blob(&bad), None);
+        // Short file is rejected.
+        assert_eq!(preload::parse_blob(&raw[..64]), None);
+    }
+
+    #[test]
+    fn preload_collect_keys_orders_first_use_before_early_and_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let k1 = "11111111111111111111111111111111";
+        let k2 = "22222222222222222222222222222222";
+        let k3 = "33333333333333333333333333333333";
+        std::fs::write(
+            dir.path().join(super::super::library::order_file()),
+            format!("{k2}\nnot-a-key\n{k1}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("early-pipelines.txt"),
+            format!("{k1}\n{k3}\n"),
+        )
+        .unwrap();
+        let keys = preload::collect_keys(dir.path());
+        assert_eq!(&keys[..3], &[k2, k1, k3]);
+        // Seed keys follow without duplicating the ones above.
+        assert!(keys.len() > 3);
+    }
 
     #[test]
     fn reported_24_core_host_leaves_room_for_two_threads_per_worker() {

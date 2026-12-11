@@ -49,7 +49,7 @@ _DRM_PANIC_REGISTRATION_RE = re.compile(
 )
 
 
-_PLAY_EXIT_RE = re.compile(r"=== VIctory Play exited with code [1-9][0-9]* ===", re.IGNORECASE)
+_PLAY_EXIT_RE = re.compile(r"=== VIctory Play(?: \(gamescope\))? exited with code [1-9][0-9]* ===", re.IGNORECASE)
 
 
 _SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
@@ -342,15 +342,61 @@ def collect_report(
     return DiagnosticReport(text=text, summary=summary, highlights=highlights)
 
 
+_GPU_JOURNAL_RE = re.compile(
+    r"^(?P<time>\S+)\s+.*?\bkernel:\s+(?P<message>amdgpu\s+(?P<device>[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):.*)$",
+    re.IGNORECASE,
+)
+_GPU_RESET_RE = re.compile(r"\b(?:ring\s+\S+\s+reset|starting\s+\S+\s+ring reset|GPU (?:smu )?mode1 reset|GPU reset|MODE1 reset)\b", re.IGNORECASE)
+_GPU_FAULT_RE = re.compile(r"\bpage fault\b", re.IGNORECASE)
+_GPU_TIMEOUT_RE = re.compile(r"\bring\s+\S+\s+timeout\b", re.IGNORECASE)
+
+
+def _gpu_incident_title(
+    first: str, highlights: Sequence[str], *, index: int | None = None
+) -> tuple[str, str]:
+    """Prefer a nearby fault/timeout on the same adapter over its recovery message."""
+    reset = _GPU_JOURNAL_RE.match(first)
+    if reset is None or not _GPU_RESET_RE.search(reset["message"]):
+        return first, first
+    try:
+        reset_at = _dt.datetime.fromisoformat(reset["time"])
+    except ValueError:
+        return first, first
+
+    if index is None:
+        index = next((i for i in range(len(highlights) - 1, -1, -1) if highlights[i] == first), 0)
+    fault = timeout = None
+    for line in reversed(highlights[:index]):
+        entry = _GPU_JOURNAL_RE.match(line)
+        if entry is None or entry["device"].lower() != reset["device"].lower():
+            continue
+        try:
+            age = (reset_at - _dt.datetime.fromisoformat(entry["time"])).total_seconds()
+        except (ValueError, TypeError):
+            continue
+        if not 0 <= age <= 10:
+            continue
+        if fault is None and _GPU_FAULT_RE.search(entry["message"]):
+            fault = (line, entry["message"])
+        if timeout is None and _GPU_TIMEOUT_RE.search(entry["message"]):
+            timeout = (line, entry["message"])
+    return fault or timeout or (first, reset["message"])
+
+
 def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
     # a launcher exit status is a symptom; prefer an actual preceding error
-    first = next(
-        (line for line in reversed(report.highlights) if not _PLAY_EXIT_RE.fullmatch(line.strip())),
-        report.highlights[-1] if report.highlights else "",
+    first_idx, first = next(
+        (
+            (i, line)
+            for i in range(len(report.highlights) - 1, -1, -1)
+            if not _PLAY_EXIT_RE.fullmatch((line := report.highlights[i]).strip())
+        ),
+        (len(report.highlights) - 1, report.highlights[-1]) if report.highlights else (0, ""),
     )
-    title += (first[:80] + "…") if len(first) > 80 else (first or "describe what happened")
+    first, title_text = _gpu_incident_title(first, report.highlights, index=first_idx)
+    title += (title_text[:80] + "…") if len(title_text) > 80 else (title_text or "describe what happened")
 
     def body_for(n_highlights: int) -> str:
         rows = "\n".join(f"| {k} | {v.replace('|', '/')} |" for k, v in report.summary.items())
@@ -380,6 +426,17 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     for n in (10, 5, 2, 0):
         url = f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(
             {"title": title, "body": body_for(n), "labels": "bug"}, quote_via=urllib.parse.quote
+        )
+        if len(url) <= MAX_ISSUE_URL:
+            return url
+    # Keep the attachment prompt even when the summary itself is too long.
+    for prompt in (
+        f"Attach the diagnostic report `{filename}` here. Full system details are in the file.",
+        "Attach the diagnostic report created by Xmemlauncher here.",
+    ):
+        body = "### What happened\n\n### Diagnostic report\n" + prompt
+        url = f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(
+            {"title": title, "body": body, "labels": "bug"}, quote_via=urllib.parse.quote
         )
         if len(url) <= MAX_ISSUE_URL:
             return url

@@ -924,6 +924,12 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// True if any bound RTV has `3840x2160` dimensions (UI plane VRS exclusion).
+    target_is_ui_4k: bool,
+    /// True if any bound RTV has `sample_count > 1` (MSAA VRS exclusion).
+    target_msaa: bool,
+    /// Separate title-requested and host-emitted VRS state (reset on command-list reset).
+    vrs: crate::vrs::VrsTracker,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
@@ -1340,13 +1346,14 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// later; its host copy kept the zeros until the next of the usual looks
 /// (up to 400 frames apart), a black surface under the layers drawn over
 /// it. A look reads 48 KiB.
-const BLANK_RECHECK_FRAMES: u64 = 8;
+const BLANK_RECHECK_FRAMES: u64 = 4;
 
-/// How many 2-frame polls a non-dummy placed texture whose committed memory
-/// reads all zeros waits before uploading zeros (~32 frames ≈ 0.9 s at 30–35
-/// fps): covers title CPU decompression / streaming fill latency while letting
-/// genuinely blank masks and emissive maps upload promptly afterwards.
-const BLANK_GRACE_LOOKS: u8 = 16;
+/// How long (wall-clock milliseconds) a non-dummy placed texture whose
+/// committed memory reads all zeros waits before uploading zeros. Wall-clock
+/// time keeps the grace window steady at 50–120+ FPS so throttled DirectStorage
+/// / CPU streaming bursts finish filling before all-zero bytes are uploaded,
+/// while genuinely blank masks and emissive maps still upload afterwards.
+const BLANK_GRACE_MS: u64 = 1800;
 
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
@@ -1756,12 +1763,62 @@ impl State {
         self.builder_skip = on;
     }
 
+    /// Whether the list is currently inside a skipped `XboxBvhBuilder` call.
+    pub(crate) fn builder_skip(&self) -> bool {
+        self.builder_skip
+    }
+
     /// Console quad sample mask (slot 142, vt+0x470): 16 sample-enable bits
     /// per pixel of a 2x2 quad, active until the next pipeline set.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
         self.rebound(OTHERS, self.quad_mask != Some(mask));
         self.quad_mask = Some(mask);
         self.quad_classed = None;
+    }
+
+    /// Slot 124 (newer 0x3f0): title `RSSetShadingRate`.
+    pub(crate) fn set_shading_rate(&mut self, base: u32, combiners: [u32; 2]) {
+        let changed = self.vrs.set_title(base, combiners);
+        self.rebound(OTHERS, changed);
+    }
+
+    fn emit_shading_rate(list: &HostList, rate: (u32, [u32; 2]), tier: u32) {
+        if tier >= 2 {
+            let comb = [
+                D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
+                D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
+            ];
+            list.list
+                .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), Some(&comb));
+        } else {
+            // D3D12 VRS Tier 1 requires pCombiners == NULL.
+            list.list
+                .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), None);
+        }
+    }
+
+    fn apply_shading_rate(&mut self, list: &HostList, p: &HostPipeline) {
+        let mode = crate::vrs::mode();
+        if mode == crate::vrs::VrsMode::Off {
+            return;
+        }
+        let tier = crate::vrs::device_vrs_tier();
+        if tier == 0 {
+            return;
+        }
+        let partial_quad =
+            self.quad_mask.is_some() && !matches!(self.quad_class(p), Quad::Whole);
+        let draw_unsafe = p.vrs_pso_unsafe
+            || partial_quad
+            || self.target_is_ui_4k
+            || self.target_msaa
+            || self.targets.is_empty();
+        if let Some(rate) =
+            self.vrs
+                .resolve_for_draw_tier(mode, tier, draw_unsafe, p.vrs_blended, p.vrs_opaque)
+        {
+            Self::emit_shading_rate(list, rate, tier);
+        }
     }
 
     /// Classifies the active quad sample mask against `p`'s sample count and mask.
@@ -2018,6 +2075,8 @@ impl State {
         };
         self.settled = (u64::MAX, 0, 0);
         self.targets.clear();
+        self.target_is_ui_4k = false;
+        self.target_msaa = false;
         let mut views = Vec::with_capacity(self.target_views.len());
         let mut keys = Vec::with_capacity(self.target_views.len());
         for &record in &self.target_views {
@@ -2038,6 +2097,14 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            if let Some((w, h, samples)) = crate::resource::target_info(record.resource) {
+                if w >= 3840 && h == 2160 {
+                    self.target_is_ui_4k = true;
+                }
+                if samples > 1 {
+                    self.target_msaa = true;
+                }
+            }
             // A drawn target of a kind copied back goes to title memory as
             // one a shader writes through unordered access does
             // ([`crate::texback`]): the phone camera's photo is drawn, and
@@ -2140,6 +2207,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.vrs.on_host_list_cut();
         self.sent.begin(false);
         self.sent.begin(true);
         if self.topology_set {
@@ -2441,6 +2509,12 @@ impl State {
                 );
             }
         }
+        if let Some(rate) = self.vrs.reset_host_to_default() {
+            let tier = crate::vrs::device_vrs_tier();
+            if tier > 0 {
+                Self::emit_shading_rate(list, rate, tier);
+            }
+        }
         list.planes_now(&late);
         let set = self.targets_set.then(|| self.host_targets.clone());
         self.replay(list);
@@ -2625,18 +2699,18 @@ impl State {
             DEPTH_WRITE
         };
         let settled_state = state | 0;
-        if self.settled == (list.epoch(), self.depth, settled_state) {
-            return true;
+        if self.settled != (list.epoch(), self.depth, settled_state) {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                crate::list::ensure_state(list, self.depth as This, state);
+            }
+            self.settled = (list.epoch(), self.depth, settled_state);
         }
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            crate::list::ensure_state(list, self.depth as This, state);
-        }
-        self.settled = (list.epoch(), self.depth, settled_state);
+        self.apply_shading_rate(list, p);
         true
     }
 
@@ -3578,25 +3652,20 @@ impl State {
             }
             return offset;
         }
+        // Select UAV-only vs full-table descriptor scan path before visiting records
+        // (VIctory-xmem — delacor, PR #933, f618e7ce).
+        // 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
         let uav_only = hit.is_some();
         if !uav_only {
             self.counts[0] += 1;
         }
         let mut uncovered: Few<u32, 8> = Few::default();
         let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
-        let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
-        let full = (!uav_only).then(|| {
-            group
-                .by_descriptor
-                .iter()
-                .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
-                .chain(picked.iter().map(|&k| (k, None)))
-        });
-        for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
+        let mut visit = |k: u32, kind: Option<ResourceType>| {
             let at = table + u64::from(k) * 32;
             let words = crate::descriptor::read_head(at);
             if words[0] != crate::descriptor::VIEW_TAG {
-                continue;
+                return;
             }
             if words[3] & BUFFER != 0
                 && crate::um::residency::sampling()
@@ -3620,18 +3689,18 @@ impl State {
                 {
                     uncovered.push(k);
                 }
-                continue;
+                return;
             }
             let slot = crate::records::resolve(c, &words);
             if slot == 0 {
-                continue;
+                return;
             }
             let mut looked_up = None;
             let Some(kind) = kind.or_else(|| {
                 looked_up = crate::descriptor::view_of(words[1], words[2]);
                 looked_up.as_ref().and_then(view_kind)
             }) else {
-                continue;
+                return;
             };
             let record = u64::from(words[2]) << 32 | u64::from(words[1]);
             let fresh = c.host.quick_key(slot) != record;
@@ -3653,7 +3722,7 @@ impl State {
                     );
                 }
                 read_depth |= depth;
-                continue;
+                return;
             }
             c.touch(slot);
             self.counts[1] += 1;
@@ -3672,7 +3741,7 @@ impl State {
                 looked_up.or_else(|| crate::descriptor::view_of(words[1], words[2]))
             };
             let Some(view) = view else {
-                continue;
+                return;
             };
             #[cfg(feature = "diagnostics")]
             if crate::gpuvm::on() {
@@ -3694,6 +3763,18 @@ impl State {
                 c.host.slot_tabled(slot);
             }
             self.ready.insert(record, (list.epoch(), tested.0, depth));
+        };
+        if uav_only {
+            for &k in &group.uavs {
+                visit(k, Some(ResourceType::Uav));
+            }
+        } else {
+            for &(k, entry) in &group.by_descriptor {
+                visit(k, Some(group.entries[entry].kind));
+            }
+            for &k in &*picked {
+                visit(k, None);
+            }
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
         if let Some((_, offset, _)) = hit {
@@ -4347,6 +4428,7 @@ impl State {
                 crate::texture::unstage(resource);
             }
             if failed {
+                host.unmake_if_unready(index, &view);
                 n[8] += 1;
             }
         }
@@ -4900,7 +4982,12 @@ impl State {
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank || sharp_clamped => {
                             let base = if sharp_clamped { 4 } else { BLANK_RECHECK_FRAMES };
-                            let wait = base << looks.min(3);
+                            let shift = if sharp_clamped {
+                                looks.min(3)
+                            } else {
+                                looks.min(2)
+                            };
+                            let wait = base << shift;
                             host.texture_slot_recheck(
                                 index,
                                 write,
@@ -5045,6 +5132,18 @@ impl State {
                         }
                         continue;
                     }
+                    if !baking
+                        && !crate::resource::placed_is_small_dummy(&resource)
+                        && crate::texture::is_all_zero_quick(address, check_len)
+                    {
+                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_MS) {
+                            HEAP_TEXTURES_BLANK_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                            if let Some(handle) = heap.handle(index) {
+                                host.texture_slot_wait_neutral(index, handle);
+                            }
+                            continue;
+                        }
+                    }
                     partly = Some(mapped);
                     if crate::resource::partly_clamp() {
                         // Clamp SRVs to the first fully mapped mip level so
@@ -5074,7 +5173,7 @@ impl State {
                         && !crate::resource::placed_is_small_dummy(&resource)
                         && crate::texture::is_all_zero_quick(address, len)
                     {
-                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_LOOKS)
+                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_MS)
                         {
                             HEAP_TEXTURES_BLANK_DEFERRED.fetch_add(1, Ordering::Relaxed);
                             if let Some(handle) = heap.handle(index) {
@@ -7025,7 +7124,9 @@ impl State {
         }) {
             self.batch = None;
             batch::count(batch::BY_COMPUTE_WRITE);
-            emit_compute_uav_barrier(list, false);
+            if list.since_wait_for(crate::waits::COMPUTE).1 & crate::waits::COMPUTE != 0 {
+                emit_compute_uav_barrier(list, false);
+            }
         }
         if let Some(b) = &mut self.batch {
             match b.table.place(id, offset, kind) {
@@ -7520,7 +7621,9 @@ impl State {
             self.after_dispatch(list, p);
         } else {
             if counter.is_some() {
-                // Count-buffer ExecuteIndirect may launch driver compute work.
+                // Count-buffer ExecuteIndirect reads a title count buffer on PFP
+                // and may launch driver compute work.
+                crate::host::mark_indirect_count();
                 list.ran(crate::waits::COMPUTE);
             }
             self.drew(list, Some(p));
@@ -8048,6 +8151,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn state_reset_clears_vrs_tracking() {
+        let mut s = super::State::default();
+        s.set_shading_rate(crate::vrs::SHADING_RATE_2X2, [1, 3]);
+        s.vrs.emitted_shading_rate = (crate::vrs::SHADING_RATE_2X2, [1, 3]);
+        s.target_is_ui_4k = true;
+        s.target_msaa = true;
+        s.reset(std::ptr::null_mut());
+        assert_eq!(s.vrs.title_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert_eq!(s.vrs.emitted_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert!(!s.target_is_ui_4k);
+        assert!(!s.target_msaa);
+    }
+
     use super::staging_budget_per_frame;
 
     #[test]

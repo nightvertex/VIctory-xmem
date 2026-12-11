@@ -1,0 +1,28 @@
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c	2026-12-03 01:18:39.660311804 -0300
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.c	2026-12-03 01:18:53.750241258 -0300
+@@ -2103,13 +2103,23 @@
+ 			       struct amdgpu_fence *timedout_fence,
+ 			       bool use_mmio)
+ {
++	ktime_t t0 = ktime_get();
++	s64 start_us, end_us;
+ 	int r;
+ 
+ 	r = amdgpu_gfx_mes_reset_queue_start(ring, vmid, timedout_fence,
+ 					      use_mmio);
+-	if (r)
++	start_us = ktime_us_delta(ktime_get(), t0);
++	if (r) {
++		dev_err(ring->adev->dev, "%s queue reset: MES step failed %d after %lld us\n",
++			ring->name, r, start_us);
+ 		return r;
+-	return amdgpu_ring_reset_helper_end(ring, timedout_fence);
++	}
++	r = amdgpu_ring_reset_helper_end(ring, timedout_fence);
++	end_us = ktime_us_delta(ktime_get(), t0) - start_us;
++	dev_err(ring->adev->dev, "%s queue reset: MES step ok in %lld us, ring test %d in %lld us\n",
++		ring->name, start_us, r, end_us);
++	return r;
+ }
+ 
+ static DEVICE_ATTR(run_cleaner_shader, 0200,

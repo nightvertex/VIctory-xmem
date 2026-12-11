@@ -51,6 +51,9 @@ _AMD_DEVICE_TABLE: dict[str, tuple[GpuArch, str]] = {
     "0x7470": (GpuArch.RDNA3, "AMD Radeon PRO W7700"),
     "0x7480": (GpuArch.RDNA3, "AMD Radeon RX 7600 / 7600 XT"),
     "0x7483": (GpuArch.RDNA3, "AMD Radeon RX 7600M / 7700S"),
+    # RDNA 3 APUs (Phoenix / Phoenix 2)
+    "0x15bf": (GpuArch.RDNA3, "AMD Radeon 740M / 760M / 780M"),
+    "0x15c8": (GpuArch.RDNA3, "AMD Radeon 740M"),
     # RDNA 3.5 APUs (GFX1150 / GFX1151)
     "0x150e": (GpuArch.RDNA3, "AMD Radeon 880M / 890M"),
     "0x1586": (GpuArch.RDNA3, "AMD Radeon 8050S / 8060S"),

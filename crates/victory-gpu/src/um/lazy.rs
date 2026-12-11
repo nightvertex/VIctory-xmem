@@ -869,12 +869,53 @@ pub fn eager(at: usize, len: usize, set: bool) {
     }
 }
 
+/// Stack-backed page-lock buffer for runs up to 64 pages (4 MiB), avoiding a
+/// heap allocation per 1-page tiled bind/unbind while preserving exact behavior
+/// for larger runs.
+enum LockedPages {
+    Inline([u64; 64], usize),
+    Heap(Vec<u64>),
+}
+
+impl LockedPages {
+    fn from_iter(n: usize, mut f: impl FnMut(usize) -> u64) -> Self {
+        if n <= 64 {
+            let mut buf = [0u64; 64];
+            for (k, slot) in buf[..n].iter_mut().enumerate() {
+                *slot = f(k);
+            }
+            Self::Inline(buf, n)
+        } else {
+            Self::Heap((0..n).map(f).collect())
+        }
+    }
+
+    fn lock_range(first: usize, pages: usize) -> Self {
+        Self::from_iter(pages, |k| lock(first + k))
+    }
+
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(buf, n) => &buf[..*n],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for LockedPages {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        self.as_slice()
+    }
+}
+
 pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
     if !aligned(at, len) || offset as usize & (K64 - 1) != 0 || id as usize >= POOLS {
         return None;
     }
     let first = at >> 16;
-    let was: Vec<u64> = (first..first + (len >> 16)).map(lock).collect();
+    let was = LockedPages::lock_range(first, len >> 16);
     if was.iter().any(|e| e & EAGER != 0) {
         for (k, &e) in was.iter().enumerate() {
             unlock(first + k, e);
@@ -1054,7 +1095,7 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
         return None;
     }
     let first = at >> 16;
-    let was: Vec<u64> = (first..first + (len >> 16)).map(lock).collect();
+    let was = LockedPages::lock_range(first, len >> 16);
     if !was.iter().any(|e| e & BOUND != 0) {
         for (k, &e) in was.iter().enumerate() {
             unlock(first + k, e);
@@ -2009,5 +2050,27 @@ mod tests {
         assert!(!is_tiled_tex(base >> 16));
         assert!(will_show(base, span));
         clear_test_bits(pre, CELL + span);
+    }
+}
+
+#[cfg(test)]
+mod locked_pages_tests {
+    use super::LockedPages;
+
+    #[test]
+    fn locked_pages_inline_and_heap_match_exact_elements() {
+        let small = LockedPages::from_iter(1, |k| (k as u64) + 7);
+        assert!(matches!(small, LockedPages::Inline(_, 1)));
+        assert_eq!(&*small, &[7]);
+
+        let edge = LockedPages::from_iter(64, |k| k as u64 * 3);
+        assert!(matches!(edge, LockedPages::Inline(_, 64)));
+        assert_eq!(edge.len(), 64);
+        assert_eq!(edge[63], 189);
+
+        let large = LockedPages::from_iter(65, |k| k as u64 * 5);
+        assert!(matches!(large, LockedPages::Heap(_)));
+        assert_eq!(large.len(), 65);
+        assert_eq!(large[64], 320);
     }
 }

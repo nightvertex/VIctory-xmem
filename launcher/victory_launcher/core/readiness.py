@@ -22,6 +22,7 @@ import json
 import os
 import re
 import struct
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -95,6 +96,7 @@ class SetupPins:
     fsr4_sha256: str = ""
     fsr4_fg_sha256: str = ""
     fsr4_driver_sha256: str = ""
+    xess_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,14 @@ def hdr_enabled_in_conf(doc: RunConfDocument | None) -> bool:
     return hdr_val == "1"
 
 
+def wayland_enabled_in_conf(doc: RunConfDocument | None) -> bool:
+    """Return True when `VICTORY_WAYLAND=1` is active in `run.conf`."""
+    if doc is None:
+        return False
+    wl_val, _ = doc.effective_value("VICTORY_WAYLAND")
+    return (wl_val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass
 class LauncherCacheStamps:
     """Lightweight stamps stored in `<repo>/local/cache/.xmemlauncher-stamps.json`."""
@@ -185,8 +195,10 @@ _SHADER_TOKEN_RE = re.compile(rb'//|/\*|"|r(?:#*"|#)|\'|[\t\n\x0c\r ]+')
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _VSH2_MAGIC = b"VSH2"
 _SHADER_HASH_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], str]] = {}
+_STAMPS_LOCK = threading.Lock()
 
 STAMPS_REL = Path("local") / "cache" / ".xmemlauncher-stamps.json"
+TRANSLATED_SETS_REL = Path("local") / "cache" / "shaders" / ".translated-sets"
 
 
 def _strip_rust_comments_and_whitespace(text: bytes) -> bytes:
@@ -338,20 +350,92 @@ def compute_shader_source_hash(repo: Path) -> str:
     return digest
 
 
-def inspect_shader_cache_source_hash(repo: Path) -> str:
-    """Sample the newest `VSH2` shader cache headers under `local/cache/shaders/` for `SOURCE`.
+def _read_vsh2_source(file_path: str) -> str:
+    try:
+        with open(file_path, "rb") as fh:
+            hdr = fh.read(40)
+    except OSError:
+        return ""
+    if len(hdr) != 40 or hdr[:4] != _VSH2_MAGIC:
+        return ""
+    if struct.unpack("<I", hdr[4:8])[0] != 32:
+        return ""
+    source = hdr[8:40].decode("ascii", errors="ignore")
+    return source if _HEX32_RE.match(source) else ""
 
-    Returns the 32-hex `VICTORY_SHADER_SOURCE_HASH` embedded in the newest sampled `VSH2`
-    file, or `""` if no `VSH2` cache files exist. Bounded to a handful of files (< 5 ms).
+
+def _sample_spread(items: list[tuple[float, str]], max_samples: int) -> list[tuple[float, str]]:
+    """Return newest entries plus evenly-spaced entries across the full mtime range."""
+    n = len(items)
+    if n <= max_samples:
+        return list(items)
+    chosen: list[int] = list(range(min(4, n)))
+    rest = max_samples - len(chosen)
+    if rest > 0 and n > len(chosen):
+        start = len(chosen)
+        span = n - 1 - start
+        if rest == 1 or span <= 0:
+            chosen.append(n - 1)
+        else:
+            for k in range(rest):
+                idx = start + round(k * span / (rest - 1))
+                if idx not in chosen:
+                    chosen.append(idx)
+    return [items[i] for i in chosen]
+
+
+def read_translated_shader_sets(repo: Path) -> dict[tuple[str, str], int]:
+    """Read `<repo>/local/cache/shaders/.translated-sets` written by `victory shaders`.
+
+    Returns `{(source_hash, hwrt_mode_tag): shader_count}` where `hwrt_mode_tag` is
+    `"std"`, `"hwrt"`, or `"hwrt-nolift"`.
+    """
+    marker = repo / TRANSLATED_SETS_REL
+    if not marker.is_file():
+        return {}
+    found: dict[tuple[str, str], int] = {}
+    try:
+        text = marker.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 8 or parts[0] != "v1":
+            continue
+        source, mode = parts[1], parts[2]
+        if not _HEX32_RE.match(source) or mode not in ("std", "hwrt", "hwrt-nolift"):
+            continue
+        try:
+            count = int(parts[6])
+        except ValueError:
+            continue
+        if count > 0:
+            found[(source, mode)] = max(found.get((source, mode), 0), count)
+    return found
+
+
+def inspect_shader_cache_sources(repo: Path, *, target_source: str = "") -> tuple[str, set[str]]:
+    """Inspect `VSH2` shader cache headers under `local/cache/shaders/` for `SOURCE` hashes.
+
+    Returns `(newest_source, observed_sources)`.
+
+    Because `local/cache/shaders/` is a shared content-addressed cache across branches and
+    translator revisions (for example `FORK_TRANSLATOR_REVISION=15` on `main` alongside
+    `20` on `unstable`), newer files from another branch can sit at the top of every
+    `00..ff` bucket while an older branch's shader set remains intact below them. Sampling
+    across each bucket's full mtime range (plus a bounded bucket sweep when `target_source`
+    is requested) detects coexisting shader sets quickly without scanning all 256 buckets.
     """
     shaders_dir = repo / "local" / "cache" / "shaders"
     if not shaders_dir.is_dir():
-        return ""
+        return "", set()
     subdirs: list[tuple[float, str]] = []
     direct_files: list[tuple[float, str]] = []
     try:
         with os.scandir(shaders_dir) as it:
             for entry in it:
+                if entry.name.startswith("."):
+                    continue
                 try:
                     if entry.is_dir(follow_symlinks=False):
                         subdirs.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
@@ -360,19 +444,22 @@ def inspect_shader_cache_source_hash(repo: Path) -> str:
                 except OSError:
                     continue
     except OSError:
-        return ""
+        return "", set()
 
     candidates: list[tuple[float, str]] = []
     if direct_files:
         direct_files.sort(key=lambda item: item[0], reverse=True)
-        candidates.extend(direct_files[:8])
+        candidates.extend(_sample_spread(direct_files, 16))
 
     subdirs.sort(key=lambda item: item[0], reverse=True)
+    bucket_lists: list[list[tuple[float, str]]] = []
     for _, sub_path in subdirs[:4]:
         sub_files: list[tuple[float, str]] = []
         try:
             with os.scandir(sub_path) as it:
                 for entry in it:
+                    if entry.name.startswith("."):
+                        continue
                     try:
                         if entry.is_file(follow_symlinks=False):
                             sub_files.append((entry.stat(follow_symlinks=False).st_mtime, entry.path))
@@ -381,23 +468,52 @@ def inspect_shader_cache_source_hash(repo: Path) -> str:
         except OSError:
             continue
         sub_files.sort(key=lambda item: item[0], reverse=True)
-        candidates.extend(sub_files[:8])
+        bucket_lists.append(sub_files)
+        candidates.extend(_sample_spread(sub_files, 24))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
+    newest_source = ""
+    observed: set[str] = set()
+    seen_paths: set[str] = set()
     for _, file_path in candidates:
-        try:
-            with open(file_path, "rb") as fh:
-                hdr = fh.read(40)
-        except OSError:
+        if file_path in seen_paths:
             continue
-        if len(hdr) != 40 or hdr[:4] != _VSH2_MAGIC:
+        seen_paths.add(file_path)
+        source = _read_vsh2_source(file_path)
+        if not source:
             continue
-        if struct.unpack("<I", hdr[4:8])[0] != 32:
-            continue
-        source = hdr[8:40].decode("ascii", errors="ignore")
-        if _HEX32_RE.match(source):
-            return source
-    return ""
+        if not newest_source:
+            newest_source = source
+        observed.add(source)
+        if target_source and newest_source and target_source in observed:
+            return newest_source, observed
+
+    if target_source and target_source not in observed:
+        remaining = 2048
+        for sub_files in bucket_lists:
+            for _, file_path in sub_files:
+                if remaining <= 0:
+                    return newest_source, observed
+                if file_path in seen_paths:
+                    continue
+                seen_paths.add(file_path)
+                remaining -= 1
+                source = _read_vsh2_source(file_path)
+                if not source:
+                    continue
+                if not newest_source:
+                    newest_source = source
+                observed.add(source)
+                if source == target_source:
+                    return newest_source, observed
+
+    return newest_source, observed
+
+
+def inspect_shader_cache_source_hash(repo: Path) -> str:
+    """Return the newest `VSH2` `SOURCE` hash under `local/cache/shaders/`, or `""`."""
+    newest, _ = inspect_shader_cache_sources(repo)
+    return newest
 
 
 def _strip_hash_from_shader_key(shader_key: str) -> str:
@@ -479,6 +595,7 @@ def parse_setup_pins(repo: Path) -> SetupPins:
         fsr4_sha256=_tok("FSR4", 1),
         fsr4_fg_sha256=_tok("FSR4_FG", 1),
         fsr4_driver_sha256=_tok("FSR4_DRIVER", 1),
+        xess_sha256=_tok("XESS", 1),
     )
 
 
@@ -704,36 +821,37 @@ def snapshot_mode_stamps(
     """Record currently-valid cache stamps for the active mode before switching `VICTORY_HW_RT`."""
     if readiness is None:
         return
-    stamps = load_cache_stamps(repo)
-    pins = parse_setup_pins(repo)
-    mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
-    revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
-    changed = False
+    with _STAMPS_LOCK:
+        stamps = load_cache_stamps(repo)
+        pins = parse_setup_pins(repo)
+        mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
+        revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
+        changed = False
 
-    if readiness.cache.shaders_translated and not readiness.shaders_stale and revs.shader_key:
-        if revs.shader_key not in stamps.known_shader_keys:
-            stamps.known_shader_keys.append(revs.shader_key)
-            changed = True
-        if stamps.last_shader_key != revs.shader_key:
-            stamps.last_shader_key = revs.shader_key
-            changed = True
-    active = readiness.cache.active_folder
-    if (
-        readiness.cache.pipelines_warmed
-        and active is not None
-        and not readiness.warm_stale
-        and not readiness.mesa_stale
-        and revs.pipeline_key
-    ):
-        if stamps.known_pipeline_folders.get(revs.pipeline_key) != active.name:
-            stamps.known_pipeline_folders[revs.pipeline_key] = active.name
-            changed = True
-        if stamps.last_pipeline_key != revs.pipeline_key:
-            stamps.last_pipeline_key = revs.pipeline_key
-            changed = True
+        if readiness.cache.shaders_translated and not readiness.shaders_stale and revs.shader_key:
+            if revs.shader_key not in stamps.known_shader_keys:
+                stamps.known_shader_keys.append(revs.shader_key)
+                changed = True
+            if stamps.last_shader_key != revs.shader_key:
+                stamps.last_shader_key = revs.shader_key
+                changed = True
+        active = readiness.cache.active_folder
+        if (
+            readiness.cache.pipelines_warmed
+            and active is not None
+            and not readiness.warm_stale
+            and not readiness.mesa_stale
+            and revs.pipeline_key
+        ):
+            if stamps.known_pipeline_folders.get(revs.pipeline_key) != active.name:
+                stamps.known_pipeline_folders[revs.pipeline_key] = active.name
+                changed = True
+            if stamps.last_pipeline_key != revs.pipeline_key:
+                stamps.last_pipeline_key = revs.pipeline_key
+                changed = True
 
-    if changed:
-        save_cache_stamps(repo, stamps)
+        if changed:
+            save_cache_stamps(repo, stamps)
 
 
 def snapshot_stamps_before_checkout(
@@ -747,33 +865,34 @@ def snapshot_stamps_before_checkout(
 ) -> None:
     """Record currently-valid cache revisions and checkout timestamp before revert/return/pull."""
     ts = time.time() if now is None else now
-    stamps = load_cache_stamps(repo)
-    pins = parse_setup_pins(repo)
-    mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
-    revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
+    with _STAMPS_LOCK:
+        stamps = load_cache_stamps(repo)
+        pins = parse_setup_pins(repo)
+        mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
+        revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
 
-    if readiness is not None:
-        if readiness.cache.shaders_translated and not readiness.shaders_stale and revs.shader_key:
-            if revs.shader_key not in stamps.known_shader_keys:
-                stamps.known_shader_keys.append(revs.shader_key)
-            stamps.last_shader_key = revs.shader_key
-        active = readiness.cache.active_folder
-        if (
-            readiness.cache.pipelines_warmed
-            and active is not None
-            and not readiness.warm_stale
-            and not readiness.mesa_stale
-            and revs.pipeline_key
-        ):
-            stamps.known_pipeline_folders[revs.pipeline_key] = active.name
-            stamps.last_pipeline_key = revs.pipeline_key
+        if readiness is not None:
+            if readiness.cache.shaders_translated and not readiness.shaders_stale and revs.shader_key:
+                if revs.shader_key not in stamps.known_shader_keys:
+                    stamps.known_shader_keys.append(revs.shader_key)
+                stamps.last_shader_key = revs.shader_key
+            active = readiness.cache.active_folder
+            if (
+                readiness.cache.pipelines_warmed
+                and active is not None
+                and not readiness.warm_stale
+                and not readiness.mesa_stale
+                and revs.pipeline_key
+            ):
+                stamps.known_pipeline_folders[revs.pipeline_key] = active.name
+                stamps.last_pipeline_key = revs.pipeline_key
 
-    stamps.checkout_changed_at = ts
-    # Track download-pin steps whose archives are deleted after extraction (sdk, dlls).
-    for step in predicted_steps:
-        if step in ("sdk", "dlls"):
-            stamps.pending_setup_steps[step] = ts
-    save_cache_stamps(repo, stamps)
+        stamps.checkout_changed_at = ts
+        # Track download-pin steps whose archives are deleted after extraction (sdk, dlls).
+        for step in predicted_steps:
+            if step in ("sdk", "dlls"):
+                stamps.pending_setup_steps[step] = ts
+        save_cache_stamps(repo, stamps)
 
 
 def record_completed_step_stamp(
@@ -785,37 +904,39 @@ def record_completed_step_stamp(
     hwrt_mode: str = "",
 ) -> None:
     """Update stamps after a setup/shader/warm step finishes with exit code 0."""
-    stamps = load_cache_stamps(repo)
-    pins = parse_setup_pins(repo)
-    mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
-    revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
+    with _STAMPS_LOCK:
+        stamps = load_cache_stamps(repo)
+        pins = parse_setup_pins(repo)
+        mode = _resolve_hwrt_mode(repo, doc, hwrt_mode)
+        revs = parse_cache_revisions(repo, pins, hwrt_mode=mode)
 
-    if step_id == "setup":
-        for s in ("sdk", "dlls", "mesa", "vkd3d", "prefix"):
-            stamps.pending_setup_steps.pop(s, None)
-    else:
-        stamps.pending_setup_steps.pop(step_id, None)
+        if step_id == "setup":
+            for s in ("sdk", "dlls", "mesa", "vkd3d", "prefix"):
+                stamps.pending_setup_steps.pop(s, None)
+        else:
+            stamps.pending_setup_steps.pop(step_id, None)
 
-    if step_id == "shaders" and revs.shader_key:
-        if revs.shader_key not in stamps.known_shader_keys:
+        if step_id == "shaders" and revs.shader_key:
+            if revs.shader_key in stamps.known_shader_keys:
+                stamps.known_shader_keys.remove(revs.shader_key)
             stamps.known_shader_keys.append(revs.shader_key)
-        stamps.last_shader_key = revs.shader_key
-        report = cache if cache is not None else inspect_cache(repo)
-        recorded_folder = stamps.known_pipeline_folders.get(revs.pipeline_key, "")
-        has_warm_for_key = bool(
-            recorded_folder
-            and any(f.name == recorded_folder and f.pso_count > 0 for f in report.pipeline_folders)
-        )
-        if revs.pipeline_key and not has_warm_for_key:
-            stamps.pending_setup_steps["warm"] = time.time()
-    elif step_id == "warm" and revs.pipeline_key:
-        # Always inspect without preferred_active_folder so a freshly warmed mode folder is detected.
-        report = cache if cache is not None else inspect_cache(repo)
-        if report.active_folder is not None and report.active_folder.pso_count > 0:
-            stamps.known_pipeline_folders[revs.pipeline_key] = report.active_folder.name
-            stamps.last_pipeline_key = revs.pipeline_key
+            stamps.last_shader_key = revs.shader_key
+            report = cache if cache is not None else inspect_cache(repo)
+            recorded_folder = stamps.known_pipeline_folders.get(revs.pipeline_key, "")
+            has_warm_for_key = bool(
+                recorded_folder
+                and any(f.name == recorded_folder and f.pso_count > 0 for f in report.pipeline_folders)
+            )
+            if revs.pipeline_key and not has_warm_for_key:
+                stamps.pending_setup_steps["warm"] = time.time()
+        elif step_id == "warm" and revs.pipeline_key:
+            # Always inspect without preferred_active_folder so a freshly warmed mode folder is detected.
+            report = cache if cache is not None else inspect_cache(repo)
+            if report.active_folder is not None and report.active_folder.pso_count > 0:
+                stamps.known_pipeline_folders[revs.pipeline_key] = report.active_folder.name
+                stamps.last_pipeline_key = revs.pipeline_key
 
-    save_cache_stamps(repo, stamps)
+        save_cache_stamps(repo, stamps)
 
 
 @dataclass(frozen=True)
@@ -849,12 +970,18 @@ class ReadinessReport:
     prefix_reason: str = ""
     fsr4_stale: bool = False
     fsr4_reason: str = ""
+    xess_exists: bool = False
+    xess_requested: bool = False
+    xess_stale: bool = False
+    xess_reason: str = ""
     shaders_stale: bool = False
     shaders_reason: str = ""
     warm_stale: bool = False
     warm_reason: str = ""
     hwrt_enabled: bool = False
     hdr_enabled: bool = False
+    wayland_enabled: bool = False
+    hdr_missing_surface: bool = False
 
     @property
     def can_play(self) -> bool:
@@ -901,6 +1028,9 @@ class ReadinessReport:
         )
         if fsr4_missing or self.fsr4_stale:
             steps.append("fsr4")
+
+        if (self.xess_requested and not self.xess_exists) or self.xess_stale:
+            steps.append("xess")
 
         if (not self.binary.exists or self.binary.is_stale) and "setup" not in steps:
             steps.append("build")
@@ -968,6 +1098,46 @@ def locate_victory_binary(repo: Path, expected_source_id: str = "") -> BinarySta
     )
 
 
+_WARM_PROGRESS_RE = re.compile(r"^(\d+)\s+of\s+(\d+),\s*(\d+)\s*s\s*$")
+
+
+def detect_warm_rest_status(repo: Path) -> tuple[bool, str]:
+    """Return `(active, progress_label)` for the post-exit `um-warm-rest.service` unit."""
+    import subprocess
+
+    active = False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "um-warm-rest.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        active = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        active = False
+
+    if not active:
+        return False, ""
+
+    progress = ""
+    rest_log = repo / "local" / "run" / "warm-rest.log"
+    try:
+        if rest_log.is_file():
+            tail = rest_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-15:]
+            for line in reversed(tail):
+                m = _WARM_PROGRESS_RE.match(line.strip())
+                if m:
+                    done, total = int(m.group(1)), int(m.group(2))
+                    if total > 0:
+                        progress = f" ({done:,}/{total:,})"
+                    break
+    except OSError:
+        pass
+    return True, progress
+
+
 def inspect_readiness(
     repo: Path,
     doc: RunConfDocument,
@@ -982,7 +1152,10 @@ def inspect_readiness(
     stamps = load_cache_stamps(repo)
     hwrt_mode = hwrt_shader_mode(doc)
     hwrt_enabled = bool(hwrt_mode)
-    hdr_enabled = hdr_enabled_in_conf(doc) or gamescope_hdr
+    hdr_in_conf = hdr_enabled_in_conf(doc)
+    wayland_enabled = wayland_enabled_in_conf(doc)
+    hdr_enabled = hdr_in_conf or gamescope_hdr
+    hdr_missing_surface = hdr_in_conf and not wayland_enabled and not gamescope_hdr
     revs = parse_cache_revisions(repo, pins, hwrt_mode=hwrt_mode)
     protected_folders = protected_pipeline_folders_for_checkout(repo, pins=pins, stamps=stamps)
     preferred_folder = preferred_pipeline_folder_for_doc(repo, doc, pins=pins, stamps=stamps)
@@ -1022,10 +1195,19 @@ def inspect_readiness(
     fsr4_upscaler_exists = fsr4_upscaler.is_file()
     fsr4_framegen_exists = fsr4_framegen.is_file()
 
+    xess_dll = deps / "xess" / "libxess.dll"
+    xess_exists = xess_dll.is_file()
+
     fsr_eff, _ = doc.effective_value("VICTORY_FSR")
     fsr_host_eff, _ = doc.effective_value("VICTORY_FSR_HOST")
+    xess_eff, _ = doc.effective_value("VICTORY_XESS")
+    xess_host_eff, _ = doc.effective_value("VICTORY_XESS_HOST")
     fg_eff, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN")
-    fsr4_requested = bool(fsr_eff) or fsr_host_eff == "1"
+    xess_requested = (
+        bool(xess_eff and xess_eff.strip().lower() not in ("0", "off"))
+        or xess_host_eff == "1"
+    )
+    fsr4_requested = (not xess_requested) and (bool(fsr_eff) or fsr_host_eff == "1")
     framegen_requested = fg_eff == "1"
 
     binary = locate_victory_binary(repo, expected_source_id=expected_source_id)
@@ -1172,18 +1354,52 @@ def inspect_readiness(
             fsr4_stale = True
             fsr4_reason = f"Pinned FSR 4 file(s) changed in setup.sh ({', '.join(bad_fsr4)}) — run ./setup.sh fsr4."
 
+    # --- 6b. Intel XeSS DLL freshness ---
+    xess_stale = False
+    xess_reason = ""
+    if pins.has_setup_sh and xess_exists and pins.xess_sha256:
+        if _file_sha256(xess_dll) != pins.xess_sha256:
+            xess_stale = True
+            xess_reason = "Pinned Intel XeSS library (libxess.dll) changed in setup.sh — run ./setup.sh xess."
+
     # --- 7. Translated shaders staleness ---
     shaders_stale = False
     shaders_reason = ""
-    disk_shader_source_hash = (
-        inspect_shader_cache_source_hash(repo) if cache_report.shaders_translated else ""
+    newest_disk_source, observed_disk_sources = (
+        inspect_shader_cache_sources(repo, target_source=revs.shader_source_hash)
+        if cache_report.shaders_translated
+        else ("", set())
     )
-    hwrt_shader_log_mtime = detect_hwrt_shader_log_mtime(repo) if hwrt_enabled else 0.0
+    translated_sets = read_translated_shader_sets(repo) if cache_report.shaders_translated else {}
+    mode_tag = hwrt_mode or "std"
+    disk_has_current_source = bool(
+        revs.shader_source_hash and revs.shader_source_hash in observed_disk_sources
+    )
+    disk_set_count = (
+        translated_sets.get((revs.shader_source_hash, mode_tag), 0)
+        if revs.shader_source_hash
+        else 0
+    )
+    disk_set_verified = bool(
+        disk_has_current_source
+        and disk_set_count > 0
+        and (disk_set_count >= 10_000 or disk_set_count >= cache_report.shader_file_count)
+    )
+    disk_shader_source_hash = (
+        revs.shader_source_hash if disk_has_current_source else newest_disk_source
+    )
+    hwrt_shader_log_mtime = (
+        detect_hwrt_shader_log_mtime(
+            repo, expected_source=revs.shader_source_hash, hwrt_mode=hwrt_mode
+        )
+        if hwrt_enabled
+        else 0.0
+    )
     hwrt_shaders_known = (
-        bool(revs.shader_key and revs.shader_key in stamps.known_shader_keys)
+        disk_set_verified
+        or bool(revs.shader_key and revs.shader_key in stamps.known_shader_keys)
         or bool(
-            disk_shader_source_hash
-            and disk_shader_source_hash == revs.shader_source_hash
+            disk_has_current_source
             and revs.base_shader_key
             and revs.base_shader_key in stamps.known_shader_keys
         )
@@ -1192,10 +1408,10 @@ def inspect_readiness(
         hwrt_enabled and hwrt_shader_log_mtime > 0 and hwrt_shader_log_mtime > stamps.checkout_changed_at
     )
     if cache_report.shaders_translated and revs.shader_source_hash and disk_shader_source_hash:
-        if disk_shader_source_hash != revs.shader_source_hash:
+        if not disk_has_current_source:
             shaders_stale = True
             shaders_reason = (
-                f"Translated shader cache on disk ({disk_shader_source_hash[:12]}) does not match "
+                f"Translated shader cache on disk ({newest_disk_source[:12]}) does not match "
                 f"current translator source ({revs.shader_source_hash[:12]}) — re-run ./run.sh shaders."
             )
         elif hwrt_enabled and not hwrt_shaders_known and not hwrt_shaders_external:
@@ -1205,7 +1421,8 @@ def inspect_readiness(
                 "run ./run.sh shaders."
             )
         elif (
-            revs.base_shader_key
+            not disk_set_verified
+            and revs.base_shader_key
             and stamps.last_shader_key
             and _strip_hash_from_shader_key(stamps.last_shader_key) != revs.base_shader_key
             and revs.shader_key not in stamps.known_shader_keys
@@ -1347,18 +1564,18 @@ def inspect_readiness(
     # --- Assemble granular checklist items ---
     items: list[ReadinessItem] = []
 
-    # 0. Broken HDR warning (surface prominently when enabled in run.conf or Gamescope)
-    if hdr_enabled:
+    # 0. HDR surface check: VICTORY_HDR=1 needs either Native Wayland or Gamescope --hdr-enabled.
+    if hdr_missing_surface:
         items.append(
             ReadinessItem(
-                step_id="disable_hdr",
-                title="HDR Output (Broken)",
+                step_id="enable_wayland_for_hdr",
+                title="HDR Needs Wayland or Gamescope",
                 status=StepStatus.WARNING,
                 summary=(
-                    "HDR is currently broken — it does not work and prevents the game from booting. "
-                    "Disable HDR before playing."
+                    "VICTORY_HDR=1 is enabled without Native Wayland or Gamescope HDR — XWayland "
+                    "falls back to SDR. Enable Native Wayland (VICTORY_WAYLAND=1) or Gamescope (--hdr-enabled)."
                 ),
-                action_label="Disable HDR",
+                action_label="Enable Native Wayland",
             )
         )
 
@@ -1547,6 +1764,47 @@ def inspect_readiness(
             )
         )
 
+    # 3b. Intel XeSS DLL
+    if xess_stale:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.NEEDS_ACTION,
+                summary=xess_reason,
+                action_label="Update XeSS",
+            )
+        )
+    elif xess_exists:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.OK,
+                summary="libxess.dll matches setup.sh in deps/xess/.",
+            )
+        )
+    elif xess_requested:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.NEEDS_ACTION,
+                summary="Your run.conf enables Intel XeSS, but deps/xess/libxess.dll is missing.",
+                action_label="Install XeSS",
+            )
+        )
+    else:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.OPTIONAL,
+                summary="Optional — install if you want Intel XeSS upscaling (works on AMD RDNA 2/3/4 via DP4a).",
+                action_label="Install XeSS",
+            )
+        )
+
     # 4. VIctory binary & victory.source freshness
     if not binary.exists:
         items.append(
@@ -1647,12 +1905,38 @@ def inspect_readiness(
             )
         )
     else:
+        rest_active, rest_progress = detect_warm_rest_status(repo)
+        early_target = cache_report.early_target_count
+        is_fast_start_subset = (
+            rest_active
+            or (
+                early_target > 0
+                and active_folder.pso_count >= early_target
+                and cache_report.known_pipelines_bytes >= 10_000_000
+                and active_folder.pso_count < 80_000
+            )
+        )
+        if rest_active:
+            warm_summary = (
+                f"Ready (fast start) — {active_folder.pso_count:,} pipelines compiled "
+                f"({active_folder.key_hash}) · background tail warming active{rest_progress}."
+            )
+        elif is_fast_start_subset:
+            warm_summary = (
+                f"Ready (fast start) — {active_folder.pso_count:,} early pipelines compiled "
+                f"({active_folder.key_hash}); remaining cold pipelines warm in the background after play."
+            )
+        else:
+            warm_summary = (
+                f"{active_folder.pso_count:,} compiled pipelines ready in active cache "
+                f"({active_folder.key_hash})."
+            )
         items.append(
             ReadinessItem(
                 step_id="warm",
                 title=f"Warmed GPU Pipelines{shader_mode_suffix}",
                 status=StepStatus.OK,
-                summary=f"{active_folder.pso_count:,} compiled pipelines ready in active cache ({active_folder.key_hash}).",
+                summary=warm_summary,
             )
         )
 
@@ -1684,10 +1968,16 @@ def inspect_readiness(
         prefix_reason=prefix_reason,
         fsr4_stale=fsr4_stale,
         fsr4_reason=fsr4_reason,
+        xess_exists=xess_exists,
+        xess_requested=xess_requested,
+        xess_stale=xess_stale,
+        xess_reason=xess_reason,
         shaders_stale=shaders_stale,
         shaders_reason=shaders_reason,
         warm_stale=warm_stale,
         warm_reason=warm_reason,
         hwrt_enabled=hwrt_enabled,
         hdr_enabled=hdr_enabled,
+        wayland_enabled=wayland_enabled,
+        hdr_missing_surface=hdr_missing_surface,
     )

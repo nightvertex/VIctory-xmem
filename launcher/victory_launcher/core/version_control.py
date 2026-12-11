@@ -347,6 +347,7 @@ STEP_ORDER: tuple[str, ...] = (
     "vkd3d",
     "prefix",
     "fsr4",
+    "xess",
     "build",
     "shaders",
     "warm",
@@ -360,6 +361,7 @@ STEP_HUMAN_LABELS: dict[str, str] = {
     "vkd3d": "Rebuild vkd3d-proton (./setup.sh vkd3d)",
     "prefix": "Refresh Wine Prefix (./setup.sh prefix)",
     "fsr4": "Update AMD FSR 4 (./setup.sh fsr4)",
+    "xess": "Update Intel XeSS (./setup.sh xess)",
     "build": "Rebuild VIctory (./build.sh build)",
     "shaders": "Translate Shaders (./run.sh shaders)",
     "warm": "Warm GPU Pipelines (./run.sh warm)",
@@ -427,6 +429,8 @@ def detect_changed_setup_steps(
             needed.add("vkd3d")
         if changed_vars & {"FSR4", "FSR4_FG", "FSR4_DRIVER"}:
             needed.add("fsr4")
+        if "XESS" in changed_vars:
+            needed.add("xess")
 
     if revision_diff:
         if _SHADER_REV_CHANGE_RE.search(revision_diff):

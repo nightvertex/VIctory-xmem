@@ -20,6 +20,8 @@ pub(crate) mod dstorage;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
+pub(crate) mod xess;
+#[cfg(windows)]
 pub mod files;
 pub(crate) mod gameinput;
 pub mod kernel;

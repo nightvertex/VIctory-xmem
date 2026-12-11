@@ -1,0 +1,438 @@
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_job.c
+@@ -33,11 +33,14 @@
+ #include "amdgpu_dev_coredump.h"
+ #include "amdgpu_xgmi.h"
+ 
++extern int amdgpu_pv_hung_vmid;
++
+ static void amdgpu_job_do_core_dump(struct amdgpu_device *adev,
+ 				    struct amdgpu_job *job)
+ {
+ 	int i;
+ 
++	WRITE_ONCE(amdgpu_pv_hung_vmid, job ? job->vmid : -1);
+ 	dev_info(adev->dev, "Dumping IP State\n");
+ 	for (i = 0; i < adev->num_ip_blocks; i++)
+ 		if (adev->ip_blocks[i].version->funcs->dump_ip_state)
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v12_0.c
+@@ -289,6 +289,8 @@
+ static void gfx_v12_0_userq_priv_fault_work(struct work_struct *work);
+ static void gfx_v12_0_update_perf_clk(struct amdgpu_device *adev,
+ 				      bool enable);
++static void gfx_v12_pv_alloc(struct amdgpu_device *adev);
++static void gfx_v12_pv_free(struct amdgpu_device *adev);
+ 
+ static void gfx_v12_0_kiq_set_resources(struct amdgpu_ring *kiq_ring,
+ 					uint64_t queue_mask)
+@@ -1604,6 +1606,7 @@
+ 		return r;
+ 
+ 	gfx_v12_0_alloc_ip_dump(adev);
++	gfx_v12_pv_alloc(adev);
+ 
+ 	adev->gfx.me.use_mmio_for_reset = false;
+ 	adev->gfx.mec.use_mmio_for_reset = true;
+@@ -1678,6 +1681,7 @@
+ 	kfree(adev->gfx.ip_dump_core);
+ 	kfree(adev->gfx.ip_dump_compute_queues);
+ 	kfree(adev->gfx.ip_dump_gfx_queues);
++	gfx_v12_pv_free(adev);
+ 
+ 	return 0;
+ }
+@@ -5190,6 +5194,366 @@
+ 	amdgpu_ring_write(ring, 0);  /* RESERVED field, programmed to zero */
+ }
+ 
++/*
++ * PengVIn (#5): with amdgpu.pv_waves=1 a job timeout's devcoredump also holds what the shader engines
++ * held when the timeout fired, before soft recovery kills the waves: every valid or halted wave slot
++ * with its status, PC, counters, ids, TTMPs and SGPRs, the SPI's wave counts per shader array and the
++ * compute dispatch registers as each queue selection reads them. Off by default. It reads the hung
++ * card's SQ through SQ_IND_INDEX/SQ_IND_DATA, as debugfs amdgpu_wave and umr do (#42: a boot ended
++ * within 0.1 s of umr reading waves of a hung card; umr also halts waves and reads VGPRs and memory,
++ * this does not).
++ *
++ * A wave slot is selected as umr and debugfs amdgpu_gprwave select it on GFX10 and later:
++ * GRBM_GFX_INDEX.INSTANCE_INDEX = (wgp << 2) | simd (umr src/lib/scan_waves.c MANY_TO_INSTANCE, which
++ * umr_scan_wave_slot passes as the cu that amdgpu_debugfs_gprwave_read hands to select_se_sh), and the
++ * simd argument of read_wave_data is 0 (the comment in gfx_v12_0_read_wave_data).
++ *
++ * Every step that touches the card is announced on the kernel log at error level and flushed to the
++ * consoles before it runs, so with netconsole a boot that ends inside the scan says where. GFXOFF is
++ * held off before the first read. The scan stops at the first all-ones read, which is the card no
++ * longer answering, and a queue's registers are read only after its COMPUTE_VMID was not all ones.
++ * It runs in RLC safe mode, as soft recovery's SQ_CMD write does, and not at all while a reset holds
++ * the device. Safe mode is one flag, not a count: another path that leaves it during the scan (a
++ * clock-gating or stable-pstate change) makes the scan enter it again before the next SIMD and
++ * count that, and the scan leaves it at the end only if it was the last to enter it. SGPRs are read
++ * for at most PV_SGPR_WAVES waves of the timed-out job's VMID (amdgpu_pv_hung_vmid, set by
++ * amdgpu_job_do_core_dump; every VMID when it is not known).
++ */
++extern int amdgpu_pv_hung_vmid;
++int amdgpu_pv_hung_vmid = -1;
++static int amdgpu_pv_waves;
++module_param_named(pv_waves, amdgpu_pv_waves, int, 0444);
++MODULE_PARM_DESC(pv_waves, "PengVIn: a job timeout's devcoredump lists the card's wave slots, SPI wave counts and compute dispatch registers (0 = off, default)");
++
++#define PV_WAVE_REGS 23
++#define PV_WAVE_SGPRS 124
++#define PV_WAVES_MAX 2048
++#define PV_SA_MAX 16
++#define PV_SGPR_WAVES 256
++#define PV_ALL_ONES 0xffffffff
++
++struct pv_wave {
++	u8 se, sa, wgp, simd, slot, have_sgprs;
++	u32 regs[PV_WAVE_REGS];
++	u32 sgprs[PV_WAVE_SGPRS];
++};
++
++static const struct amdgpu_hwip_reg_entry pv_dispatch_regs[] = {
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_VMID),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DISPATCH_INITIATOR),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DISPATCH_ID),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DISPATCH_END),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DISPATCH_PKT_ADDR_LO),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DISPATCH_PKT_ADDR_HI),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DIM_X),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DIM_Y),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_DIM_Z),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_START_X),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_START_Y),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_START_Z),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_NUM_THREAD_X),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_NUM_THREAD_Y),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_NUM_THREAD_Z),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_THREADGROUP_ID),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_RESTART_X),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_RESTART_Y),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_RESTART_Z),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_RELAUNCH),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_RELAUNCH2),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_PGM_LO),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_PGM_HI),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_PGM_RSRC1),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_PGM_RSRC2),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_PGM_RSRC3),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_RESOURCE_LIMITS),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_TMPRING_SIZE),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_0),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_1),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_2),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_3),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_4),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_5),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_6),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_7),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_8),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_9),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_10),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_11),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_12),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_13),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_14),
++	SOC15_REG_ENTRY_STR(GC, 0, regCOMPUTE_USER_DATA_15),
++};
++
++static const struct amdgpu_hwip_reg_entry pv_spi_regs[] = {
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_WF_ACTIVE_COUNT_GFX),
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_WF_ACTIVE_COUNT_HPG),
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_CSQ_WF_ACTIVE_STATUS),
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_CSQ_WF_ACTIVE_COUNT_0),
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_CSQ_WF_ACTIVE_COUNT_1),
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_CSQ_WF_ACTIVE_COUNT_2),
++	SOC15_REG_ENTRY_STR(GC, 0, regSPI_CSQ_WF_ACTIVE_COUNT_3),
++};
++
++static const char *const pv_wave_names[PV_WAVE_REGS] = {
++	"STATUS", "PC_LO", "PC_HI", "EXEC_LO", "EXEC_HI", "HW_ID1", "HW_ID2", "GPR_ALLOC",
++	"LDS_ALLOC", "IB_STS", "IB_STS2", "IB_DBG1", "M0", "MODE", "STATE_PRIV",
++	"EXCP_FLAG_PRIV", "EXCP_FLAG_USER", "TRAP_CTRL", "ACTIVE", "VALID_AND_IDLE",
++	"DVGPR_ALLOC_LO", "DVGPR_ALLOC_HI", "SCHED_MODE",
++};
++
++static struct {
++	struct amdgpu_device *adev;
++	struct pv_wave *waves;
++	u32 held, kept, queues, queues_read, with_sgprs, redone;
++	int vmid;
++	const char *skipped;
++	char stopped[96];
++	u32 *dispatch;
++	u32 spi[PV_SA_MAX][ARRAY_SIZE(pv_spi_regs)];
++	u64 at_ns;
++} pv;
++
++static void gfx_v12_pv_alloc(struct amdgpu_device *adev)
++{
++	if (!amdgpu_pv_waves || pv.adev)
++		return;
++	pv.queues = adev->gfx.mec.num_mec * adev->gfx.mec.num_pipe_per_mec *
++		    adev->gfx.mec.num_queue_per_pipe +
++		    adev->gfx.me.num_me * adev->gfx.me.num_pipe_per_me *
++		    adev->gfx.me.num_queue_per_pipe;
++	pv.waves = kvcalloc(PV_WAVES_MAX, sizeof(*pv.waves), GFP_KERNEL);
++	pv.dispatch = kcalloc(pv.queues * ARRAY_SIZE(pv_dispatch_regs), sizeof(u32), GFP_KERNEL);
++	if (!pv.waves || !pv.dispatch) {
++		kvfree(pv.waves);
++		kfree(pv.dispatch);
++		pv.waves = NULL;
++		pv.dispatch = NULL;
++		dev_err(adev->dev, "pv_waves: no memory, wave dumps are off\n");
++		return;
++	}
++	pv.adev = adev;
++	dev_info(adev->dev, "pv_waves: a job timeout's devcoredump lists the card's wave slots\n");
++}
++
++static void gfx_v12_pv_free(struct amdgpu_device *adev)
++{
++	if (pv.adev != adev)
++		return;
++	kvfree(pv.waves);
++	kfree(pv.dispatch);
++	memset(&pv, 0, sizeof(pv));
++}
++
++static void gfx_v12_pv_mark(struct amdgpu_device *adev, const char *what, int se, int sa)
++{
++	if (se < 0)
++		dev_err(adev->dev, "pv_waves: %s\n", what);
++	else
++		dev_err(adev->dev, "pv_waves: %s se %d sa %d, %u waves held so far\n", what, se, sa, pv.held);
++	pr_flush(200, false);
++}
++
++static void gfx_v12_pv_dump(struct amdgpu_device *adev)
++{
++	u32 se, sa, wgp, simd, slot, reg, q = 0, i, j, k, wgps, sas, x, v;
++	u32 data[1 + PV_WAVE_REGS + 8];
++	bool guarded = false, ours = false;
++
++	if (pv.adev != adev)
++		return;
++	pv.at_ns = ktime_get_ns();
++	pv.held = 0;
++	pv.kept = 0;
++	pv.with_sgprs = 0;
++	pv.redone = 0;
++	pv.queues_read = 0;
++	memset(pv.dispatch, 0, pv.queues * ARRAY_SIZE(pv_dispatch_regs) * sizeof(u32));
++	pv.vmid = READ_ONCE(amdgpu_pv_hung_vmid);
++	pv.skipped = NULL;
++	pv.stopped[0] = 0;
++	if (amdgpu_in_reset(adev)) {
++		pv.skipped = "a reset holds the device";
++		dev_err(adev->dev, "pv_waves: not read, %s\n", pv.skipped);
++		return;
++	}
++	gfx_v12_pv_mark(adev, "reading the queues' dispatch registers", -1, -1);
++	amdgpu_gfx_off_ctrl(adev, false);
++	if (RREG32_SOC15(GC, 0, regGRBM_STATUS) == PV_ALL_ONES) {
++		pv.skipped = "GRBM_STATUS read all ones with GFXOFF held off, the card does not answer";
++		dev_err(adev->dev, "pv_waves: not read, %s\n", pv.skipped);
++		amdgpu_gfx_off_ctrl(adev, true);
++		return;
++	}
++
++	mutex_lock(&adev->srbm_mutex);
++	for (i = 0; i < adev->gfx.mec.num_mec + adev->gfx.me.num_me && !pv.stopped[0]; i++) {
++		bool mec = i < adev->gfx.mec.num_mec;
++		u32 me = mec ? adev->gfx.me.num_me + i : i - adev->gfx.mec.num_mec;
++		u32 pipes = mec ? adev->gfx.mec.num_pipe_per_mec : adev->gfx.me.num_pipe_per_me;
++		u32 queues = mec ? adev->gfx.mec.num_queue_per_pipe : adev->gfx.me.num_queue_per_pipe;
++
++		for (j = 0; j < pipes && !pv.stopped[0]; j++)
++			for (k = 0; k < queues && !pv.stopped[0]; k++, q++) {
++				u32 *regs = &pv.dispatch[q * ARRAY_SIZE(pv_dispatch_regs)];
++
++				soc24_grbm_select(adev, me, j, k, 0);
++				regs[0] = RREG32(SOC15_REG_ENTRY_OFFSET(pv_dispatch_regs[0]));
++				if (regs[0] == PV_ALL_ONES) {
++					snprintf(pv.stopped, sizeof(pv.stopped), "COMPUTE_VMID of queue %u", q);
++					break;
++				}
++				for (reg = 1; reg < ARRAY_SIZE(pv_dispatch_regs); reg++)
++					regs[reg] = RREG32(SOC15_REG_ENTRY_OFFSET(pv_dispatch_regs[reg]));
++				pv.queues_read = q + 1;
++			}
++	}
++	soc24_grbm_select(adev, 0, 0, 0, 0);
++	mutex_unlock(&adev->srbm_mutex);
++	if (pv.stopped[0])
++		goto out_gfxoff;
++
++	sas = gfx_v12_0_get_sa_active_bitmap(adev);
++	gfx_v12_pv_mark(adev, "reading SQ wave slots in RLC safe mode", -1, -1);
++	mutex_lock(&adev->grbm_idx_mutex);
++	ours = !adev->gfx.rlc.in_safe_mode[0];
++	amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++	guarded = adev->gfx.rlc.in_safe_mode[0];
++	ours = ours && guarded;
++	for (se = 0; se < adev->gfx.config.max_shader_engines; se++) {
++		for (sa = 0; sa < adev->gfx.config.max_sh_per_se; sa++) {
++			if (!((sas >> (se * adev->gfx.config.max_sh_per_se + sa)) & 1))
++				continue;
++			gfx_v12_pv_mark(adev, "reading", se, sa);
++			gfx_v12_0_select_se_sh(adev, se, sa, 0, 0);
++			if (se * adev->gfx.config.max_sh_per_se + sa < PV_SA_MAX)
++				for (reg = 0; reg < ARRAY_SIZE(pv_spi_regs); reg++)
++					pv.spi[se * adev->gfx.config.max_sh_per_se + sa][reg] =
++						RREG32(SOC15_REG_ENTRY_OFFSET(pv_spi_regs[reg]));
++			gfx_v12_0_select_se_sh(adev, se, sa, 0xffffffff, 0);
++			wgps = gfx_v12_0_get_wgp_active_bitmap_per_sh(adev);
++			for (wgp = 0; wgp < 16; wgp++) {
++				if (!((wgps >> wgp) & 1))
++					continue;
++				for (simd = 0; simd < 4; simd++) {
++					if (guarded && !READ_ONCE(adev->gfx.rlc.in_safe_mode[0])) {
++						pv.redone++;
++						amdgpu_gfx_rlc_enter_safe_mode(adev, 0);
++						ours = adev->gfx.rlc.in_safe_mode[0];
++					}
++					gfx_v12_0_select_se_sh(adev, se, sa, (wgp << 2) | simd, 0);
++					for (slot = 0; slot < 16; slot++) {
++						u32 status = wave_read_ind(adev, slot, ixSQ_WAVE_STATUS);
++						u32 state = wave_read_ind(adev, slot, ixSQ_WAVE_STATE_PRIV);
++						struct pv_wave *w;
++
++						if (status == PV_ALL_ONES || state == PV_ALL_ONES) {
++							snprintf(pv.stopped, sizeof(pv.stopped),
++								 "%s of se %u sa %u wgp %u simd %u slot %u",
++								 status == PV_ALL_ONES ? "STATUS" : "STATE_PRIV",
++								 se, sa, wgp, simd, slot);
++							goto out;
++						}
++						if (!(status & SQ_WAVE_STATUS__VALID_MASK) &&
++						    (!(state & SQ_WAVE_STATE_PRIV__HALT_MASK) || status == 0xbebebeef))
++							continue;
++						pv.held++;
++						if (pv.kept >= PV_WAVES_MAX)
++							continue;
++						w = &pv.waves[pv.kept++];
++						w->se = se;
++						w->sa = sa;
++						w->wgp = wgp;
++						w->simd = simd;
++						w->slot = slot;
++						w->have_sgprs = 0;
++						x = 0;
++						gfx_v12_0_read_wave_data(adev, 0, 0, slot, data, &x);
++						memcpy(w->regs, &data[1], sizeof(w->regs));
++						v = REG_GET_FIELD(w->regs[6], SQ_WAVE_HW_ID2, VM_ID);
++						if (pv.with_sgprs < PV_SGPR_WAVES && (pv.vmid < 0 || (int)v == pv.vmid)) {
++							wave_read_regs(adev, slot, 0, SQIND_WAVE_SGPRS_OFFSET,
++								       PV_WAVE_SGPRS, w->sgprs);
++							w->have_sgprs = 1;
++							pv.with_sgprs++;
++						}
++					}
++				}
++			}
++		}
++	}
++out:
++	gfx_v12_0_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
++	if (ours)
++		amdgpu_gfx_rlc_exit_safe_mode(adev, 0);
++	mutex_unlock(&adev->grbm_idx_mutex);
++out_gfxoff:
++	amdgpu_gfx_off_ctrl(adev, true);
++	if (pv.stopped[0])
++		dev_err(adev->dev, "pv_waves: the card stopped answering: %s read all ones; %u waves held before it\n",
++			pv.stopped, pv.held);
++	else
++		dev_err(adev->dev, "pv_waves: done, %u waves held, %u kept, SGPRs of %u, safe mode entered again %u times\n",
++			pv.held, pv.kept, pv.with_sgprs, pv.redone);
++}
++
++static void gfx_v12_pv_print(struct amdgpu_device *adev, struct drm_printer *p)
++{
++	u32 q, reg, i, s;
++
++	if (pv.adev != adev)
++		return;
++	if (pv.skipped) {
++		drm_printf(p, "\npv_waves: not read: %s\n", pv.skipped);
++		return;
++	}
++	drm_printf(p, "\npv_waves: read at %llu ns, before soft recovery\n", pv.at_ns);
++	if (pv.stopped[0])
++		drm_printf(p, "pv_waves: the card stopped answering: %s read all ones; what follows is what was read before\n",
++			   pv.stopped);
++	if (pv.vmid >= 0)
++		drm_printf(p, "pv_waves: SGPRs read for %u waves of the timed-out job's VMID %d (at most %u)\n",
++			   pv.with_sgprs, pv.vmid, PV_SGPR_WAVES);
++	else
++		drm_printf(p, "pv_waves: SGPRs read for %u waves of any VMID (the timed-out job's is not known, at most %u)\n",
++			   pv.with_sgprs, PV_SGPR_WAVES);
++	for (q = 0; q < pv.queues; q++) {
++		if (q >= pv.queues_read) {
++			drm_printf(p, "pv_dispatch %u: not read\n", q);
++			continue;
++		}
++		drm_printf(p, "pv_dispatch %u:", q);
++		for (reg = 0; reg < ARRAY_SIZE(pv_dispatch_regs); reg++)
++			drm_printf(p, " %s=0x%08x", pv_dispatch_regs[reg].reg_name + 3,
++				   pv.dispatch[q * ARRAY_SIZE(pv_dispatch_regs) + reg]);
++		drm_printf(p, "\n");
++	}
++	for (s = 0; s < PV_SA_MAX && s < adev->gfx.config.max_shader_engines *
++						adev->gfx.config.max_sh_per_se; s++) {
++		drm_printf(p, "pv_spi se %u sa %u:", s / adev->gfx.config.max_sh_per_se,
++			   s % adev->gfx.config.max_sh_per_se);
++		for (reg = 0; reg < ARRAY_SIZE(pv_spi_regs); reg++)
++			drm_printf(p, " %s=0x%08x", pv_spi_regs[reg].reg_name + 3, pv.spi[s][reg]);
++		drm_printf(p, "\n");
++	}
++	drm_printf(p, "pv_waves: %u held, %u kept\n", pv.held, pv.kept);
++	if (pv.redone)
++		drm_printf(p, "pv_waves: RLC safe mode was left by another path during the scan and entered again %u times; slots read in between were read outside it\n",
++			   pv.redone);
++	for (i = 0; i < pv.kept; i++) {
++		const struct pv_wave *w = &pv.waves[i];
++
++		drm_printf(p, "pv_wave se %u sa %u wgp %u simd %u slot %u:", w->se, w->sa, w->wgp,
++			   w->simd, w->slot);
++		for (reg = 0; reg < PV_WAVE_REGS; reg++)
++			drm_printf(p, " %s=0x%08x", pv_wave_names[reg], w->regs[reg]);
++		drm_printf(p, "\npv_sgprs:");
++		for (reg = 0; w->have_sgprs && reg < PV_WAVE_SGPRS; reg++)
++			drm_printf(p, " %08x", w->sgprs[reg]);
++		drm_printf(p, "\n");
++	}
++}
++
+ static void gfx_v12_ip_print(struct amdgpu_ip_block *ip_block, struct drm_printer *p)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+@@ -5252,6 +5616,7 @@
+ 			}
+ 		}
+ 	}
++	gfx_v12_pv_print(adev, p);
+ }
+ 
+ static void gfx_v12_ip_dump(struct amdgpu_ip_block *ip_block)
+@@ -5318,6 +5683,8 @@
+ 	soc24_grbm_select(adev, 0, 0, 0, 0);
+ 	mutex_unlock(&adev->srbm_mutex);
+ 	amdgpu_gfx_off_ctrl(adev, true);
++
++	gfx_v12_pv_dump(adev);
+ }
+ 
+ static int gfx_v12_0_reset_kgq(struct amdgpu_ring *ring,
+--- a/kernel/printk/printk.c
++++ b/kernel/printk/printk.c
+@@ -4589,6 +4589,7 @@
+ {
+ 	return __pr_flush(NULL, timeout_ms, reset_on_progress);
+ }
++EXPORT_SYMBOL_GPL(pr_flush);
+ 
+ /*
+  * Delayed printk version, for scheduler-internal messages:

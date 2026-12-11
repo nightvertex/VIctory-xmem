@@ -89,6 +89,28 @@
 //! 15: Clamp `record_slot` (incl. typed-buffer integer twins) and
 //! `record_carried` chunk handles against `VIEW_LIMIT` / `RECORD_TWINS - 1` so
 //! out-of-range or unaligned `RECORDS_SELF` loads cannot escape `HostHeap`.
-//! 16: Unreachable CFG blocks pruned before SSA (old-main `31e7e781`, with
+//! 16: HWRT ray-query lifting optimizations: `SKIP_PROCEDURAL_PRIMITIVES` on
+//! triangle-only lifted queries (eliminating `CandidateType` branch and
+//! `cb_check`), single shared `allocateRayQuery` handle per shader (restoring
+//! 16-entry hardware BVH LDS stacks on multi-query shaders and collapsing LDS
+//! stacks to 2 KiB), eager committed-attribute materialization guarded by
+//! `CommittedStatus == 1` into private SSA-promotable vars, and exact
+//! zero-barrier Wave32 lowering for lifted HWRT shaders on RDNA 3.
+//! 17: Demand-side guard-select peeling (`peel_guards` in `bitcode/opt.rs`):
+//! eliminates redundant intermediate `Tag::Guard` `select(g, new, old)` chains
+//! and implied `i1` `and`/`or` guard checks inside predicated EXEC spans via
+//! monotone backward fixpoint analysis (preserving cross-lane, derivative,
+//! sampling, memory, and loop-carried phi boundaries exactly).
+//! 18: RADV hardware bridges (`RADV.alu` `fma_f32_to_f16_amd`,
+//! `pack_2xf16`/`f32_to_f16_lo` for native hardware `d16`,
+//! `RADV.tex_gather` for `image_gather4`/`_l`/`_l_o`/`_b`, and `RADV.cube_raw`
+//! for pre-projected cube coords + native `image_sample_d`), `v_dot2_f32_f16`
+//! / `v_dot2c_f32_f16` lowering, and `0x120` `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL`
+//! / `PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE` metadata parity.
+//! 19: Extra `RADV.alu` hardware bridges (`v_cvt_pkrtz_f16_f32`, `v_mul/mad_{u,i}32_{u,i}24`,
+//! `v_perm_b32`, `v_alignbit_b32`, `v_alignbyte_b32`), entry-hoisted `root_view`,
+//! 3-VALU RDNA `NanGuard::Color16` on `d16` `image_store`, `DOM_LOADS` enabled
+//! by default in `bitcode/opt`, and static upper-bound SGPR loop proof in `counted`.
+//! 20: Unreachable CFG blocks pruned before SSA (old-main `31e7e781`, with
 //! `ccfd8463`; there the bump was `64ced94c`, TRANSLATOR_VERSION 20 to 21).
-pub const FORK_TRANSLATOR_REVISION: u32 = 16;
+pub const FORK_TRANSLATOR_REVISION: u32 = 20;

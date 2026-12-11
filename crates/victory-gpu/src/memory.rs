@@ -1686,7 +1686,7 @@ fn geometry_records(table: u64) -> Vec<(u64, u64, u64, u64)> {
 static SIZE_SLOTS: std::sync::RwLock<Option<std::collections::HashSet<u64>>> =
     std::sync::RwLock::new(None);
 
-fn note_size_slot(slot: u64) {
+pub(crate) fn note_size_slot(slot: u64) {
     let mut set = SIZE_SLOTS.write().unwrap_or_else(|e| e.into_inner());
     let set = set.get_or_insert_with(Default::default);
     if set.len() > 1 << 16 {

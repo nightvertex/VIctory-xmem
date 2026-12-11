@@ -69,6 +69,30 @@ class DiagnosticsTests(unittest.TestCase):
         hl = find_highlights(lines)
         self.assertEqual(len(hl), 3)
 
+    def test_gamescope_exit_prefers_specific_xio_error(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        error = 'XIO:  fatal IO error 110 (Connection timed out) on X server ":2"'
+        exit_line = "=== VIctory Play (gamescope) exited with code 134 ==="
+        report = DiagnosticReport(text="", highlights=find_highlights([error, exit_line]))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(error, query["title"][0])
+        self.assertIn(exit_line, query["body"][0])
+        self.assertIn(error, query["body"][0])
+
+    def test_gamescope_exit_only_remains_reportable(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        exit_line = "=== VIctory Play (gamescope) exited with code 134 ==="
+        report = DiagnosticReport(text="", highlights=find_highlights([exit_line]))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(exit_line, query["title"][0])
+        self.assertIn(exit_line, query["body"][0])
+
     def test_drm_registration_is_not_a_crash(self) -> None:
         benign = "kernel: amdgpu: [drm] Registered 4 planes with drm panic"
         actual = "kernel: Kernel panic - not syncing: fatal exception"
@@ -193,12 +217,83 @@ class DiagnosticsTests(unittest.TestCase):
         ).query)
         self.assertIn(exit_line, query["title"][0])
 
+    def test_gpu_recovery_title_preserves_nearby_fault(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        fault = "2026-12-11T00:56:03+00:00 host kernel: amdgpu 0000:03:00.0: [gfxhub] page fault (src_id:0 ring:24 vmid:5)"
+        timeout = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: ring gfx_0.0.0 timeout"
+        reset = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: Ring gfx_0.0.0 reset succeeded"
+        lines = [fault, timeout, reset]
+        report = DiagnosticReport(text="", highlights=find_highlights(lines))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("[gfxhub] page fault", query["title"][0])
+        self.assertNotIn("reset succeeded", query["title"][0])
+        for line in lines:
+            self.assertIn(line, query["body"][0])
+
+    def test_gpu_recovery_title_ignores_old_or_other_adapter_fault(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        old = "2026-12-11T00:55:03+00:00 host kernel: amdgpu 0000:03:00.0: [gfxhub] page fault"
+        other = "2026-12-11T00:56:04+00:00 host kernel: amdgpu 0000:04:00.0: [gfxhub] page fault"
+        timeout = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: ring gfx_0.0.0 timeout"
+        reset = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: Ring gfx_0.0.0 reset succeeded"
+        report = DiagnosticReport(text="", highlights=[old, other, timeout, reset])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("ring gfx_0.0.0 timeout", query["title"][0])
+        self.assertNotIn("page fault", query["title"][0])
+        report.highlights = [old, other, reset]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("reset succeeded", query["title"][0])
+        self.assertNotIn("page fault", query["title"][0])
+
+    def test_gpu_recovery_title_uses_selected_last_duplicate_reset_index(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        fault = "2026-12-11T00:56:04+00:00 host kernel: amdgpu 0000:03:00.0: [gfxhub] page fault"
+        reset = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: Ring gfx_0.0.0 reset succeeded"
+        report = DiagnosticReport(text="", highlights=[reset, fault, reset])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("[gfxhub] page fault", query["title"][0])
+        self.assertNotIn("reset succeeded", query["title"][0])
+
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 
         report = DiagnosticReport(text="", summary={"GPU": "x"}, highlights=["error: " + "y" * 390] * 60)
         url = build_issue_url(report, filename="r.txt")
         self.assertLessEqual(len(url), MAX_ISSUE_URL)
+
+    def test_issue_url_preserves_attachment_when_summary_is_oversized(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text="", summary={"GPU": "ä" * MAX_ISSUE_URL})
+        filename = "xmem-diagnostic-20261211-110000.txt"
+        url = build_issue_url(report, filename=filename)
+        self.assertLessEqual(len(url), MAX_ISSUE_URL)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertIn(filename, query["body"][0])
+        self.assertIn("### What happened", query["body"][0])
+        self.assertIn("### Diagnostic report", query["body"][0])
+        self.assertEqual(query["labels"], ["bug"])
+
+    def test_issue_url_preserves_generic_prompt_for_oversized_filename(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text="", summary={"GPU": "x"})
+        url = build_issue_url(report, filename="ä" * MAX_ISSUE_URL)
+        self.assertLessEqual(len(url), MAX_ISSUE_URL)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertIn("Attach the diagnostic report created by Xmemlauncher", query["body"][0])
+        self.assertEqual(query["labels"], ["bug"])
 
 
 if __name__ == "__main__":

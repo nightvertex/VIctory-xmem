@@ -11,6 +11,8 @@ impl Writer {
         std::thread::Builder::new()
             .name("victory-known".into())
             .spawn(move || {
+                #[cfg(windows)]
+                crate::cores::pin_background_worker("victory-known");
                 loop {
                     let done = match pending.recv_timeout(Duration::from_secs(2)) {
                         Ok(done) => Some(done),

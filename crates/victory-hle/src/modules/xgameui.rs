@@ -280,7 +280,9 @@ mod dialog {
     }
 }
 
-static VTABLE: Methods<20> = Methods([
+extern "system" fn missing_void(_: This) {}
+
+static VTABLE: Methods<59> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -301,6 +303,45 @@ static VTABLE: Methods<20> = Methods([
     text_entry_async as *const (),    // 0x88
     text_entry_size as *const (),     // 0x90
     text_entry_result as *const (),   // 0x98
+    missing::<20> as *const (),
+    missing::<21> as *const (),
+    missing::<22> as *const (),
+    missing::<23> as *const (),
+    missing::<24> as *const (),
+    missing::<25> as *const (),
+    missing::<26> as *const (),
+    missing::<27> as *const (),
+    missing::<28> as *const (),
+    missing::<29> as *const (),
+    missing::<30> as *const (),
+    missing::<31> as *const (),
+    missing::<32> as *const (),
+    missing::<33> as *const (),
+    missing::<34> as *const (),
+    missing_void as *const (), // XGameUiTextEntryClose returns void
+    missing::<36> as *const (),
+    missing::<37> as *const (),
+    missing::<38> as *const (),
+    missing::<39> as *const (),
+    missing::<40> as *const (),
+    missing::<41> as *const (),
+    missing::<42> as *const (),
+    missing::<43> as *const (),
+    missing::<44> as *const (),
+    missing::<45> as *const (),
+    missing::<46> as *const (),
+    missing::<47> as *const (),
+    missing::<48> as *const (),
+    missing::<49> as *const (),
+    missing::<50> as *const (),
+    missing::<51> as *const (),
+    missing::<52> as *const (),
+    missing::<53> as *const (),
+    missing::<54> as *const (),
+    missing::<55> as *const (),
+    missing::<56> as *const (),
+    missing::<57> as *const (),
+    missing::<58> as *const (),
 ]);
 
 #[cfg(test)]

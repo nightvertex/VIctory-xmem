@@ -544,12 +544,29 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
 ",
         )?;
     }
+    let total_done = done.load(Ordering::Relaxed);
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        total_done,
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
+    let hwrt_mode = if !victory_shader::emit::hw_rt() {
+        "std"
+    } else if victory_shader::emit::hw_rt_lift() {
+        "hwrt"
+    } else {
+        "hwrt-nolift"
+    };
+    println!(
+        "translator   source={} version={} fork={} hw_rt={hwrt_mode}",
+        victory_shader::emit::SOURCE,
+        victory_shader::TRANSLATOR_VERSION,
+        victory_shader::FORK_TRANSLATOR_REVISION,
+    );
+    if total_done > 0 {
+        victory_hle::modules::d3d12x::mark_shaders_complete(total_done);
+    }
     let (stale, refreshed, changed) = victory_hle::modules::d3d12x::stale_shaders();
     if stale > 0 {
         println!(
@@ -567,7 +584,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
     println!("{scan}");
     // Only a pass over the game's shaders says what is not in use (25,790
     // translate on the test machine); a pass over a few files does not.
-    if done.load(Ordering::Relaxed) >= 10_000 {
+    if total_done >= 10_000 {
         prune_translations();
     }
     Ok(())

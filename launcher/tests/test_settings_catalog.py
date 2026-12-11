@@ -53,9 +53,26 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(ui_plane.short_label_for("3840x2160"), "On (3840×2160)")
 
         hdr = next(item for item in display if item.key == "VICTORY_HDR")
-        self.assertIn("broken", hdr.warning.lower())
-        self.assertIn("broken", hdr.summary.lower())
-        self.assertEqual(hdr.short_label_for("1"), "On (Broken)")
+        self.assertEqual(hdr.warning, "")
+        self.assertIn("hdr10", hdr.summary.lower())
+        self.assertEqual(hdr.short_label_for("1"), "On")
+
+        wayland = next(item for item in display if item.key == "VICTORY_WAYLAND")
+        self.assertEqual(wayland.group, "Upscaling & Display")
+        self.assertEqual(wayland.choices, ("0", "1"))
+        self.assertEqual(wayland.short_label_for("1"), "On")
+
+        monitor = next(item for item in display if item.key == "VICTORY_WAYLAND_MONITOR")
+        self.assertEqual(monitor.group, "Upscaling & Display")
+        self.assertIn("DP-1", monitor.choices)
+        self.assertEqual(monitor.short_label_for("DP-1"), "DP-1")
+
+        present_mode = next(item for item in display if item.key == "VICTORY_PRESENT_MODE")
+        self.assertEqual(present_mode.group, "Upscaling & Display")
+        self.assertIn("mailbox", present_mode.choices)
+        self.assertIn("fifo", present_mode.choices)
+        self.assertEqual(present_mode.short_label_for("mailbox"), "Mailbox")
+        self.assertEqual(present_mode.short_label_for("fifo"), "FIFO")
 
         hwrt = next(item for item in display if item.key == "VICTORY_HW_RT")
         self.assertTrue(hwrt.rewarms_pipelines)
@@ -63,7 +80,9 @@ class SettingsCatalogTests(unittest.TestCase):
         defs_by_name = {d.name: d for d in defs}
         self.assertEqual(defs_by_name["VICTORY_HW_RT"].default, "1")
         self.assertEqual(defs_by_name["VICTORY_HW_RT_REUSE"].default, "1")
-        self.assertEqual(defs_by_name["VICTORY_HW_RT_DEMOTE"].default, "1")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_DEMOTE"].default, "auto")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_COMPACT"].default, "auto")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_LEAN_BUILDER"].default, "1")
 
     def test_proton_is_a_launcher_only_text_setting(self) -> None:
         proton = next(item for item in build_display_settings([]) if item.key == "PROTON")
@@ -78,8 +97,9 @@ class SettingsCatalogTests(unittest.TestCase):
         defs = parse_defaults((REPO_ROOT / "run.conf.default").read_text(encoding="utf-8"))
         weather = next(item for item in build_display_settings(defs) if item.key == "VICTORY_WEATHER")
         self.assertEqual(weather.default_value, "game")
-        self.assertEqual(weather.choices, ("game", "varied"))
-        self.assertEqual(weather.label_for("varied"), "Varied")
+        self.assertEqual(weather.choices, ("game", "fix", "varied"))
+        self.assertEqual(weather.label_for("fix"), "Schedule Fix (seasons & story intact)")
+        self.assertEqual(weather.label_for("varied"), "Varied (all weather types)")
         self.assertFalse(weather.rewarms_pipelines)
 
     def test_unknown_future_setting_falls_back_gracefully(self) -> None:

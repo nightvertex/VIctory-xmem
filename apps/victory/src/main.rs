@@ -139,9 +139,12 @@ enum Command {
         /// Those made before too.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
+        /// Only the pipelines earlier runs drew with (or the bundled early seed).
         #[arg(long)]
         used: bool,
+        /// All known pipelines (overrides --used).
+        #[arg(long)]
+        all: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -245,8 +248,9 @@ fn main() -> Result<()> {
             limit,
             again,
             used,
+            all,
             these,
-        } => warm::run(jobs, limit, again, used, these),
+        } => warm::run(jobs, limit, again, used, all, these),
         Command::Run {
             exe,
             unimplemented,

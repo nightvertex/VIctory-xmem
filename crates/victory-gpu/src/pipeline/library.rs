@@ -380,6 +380,7 @@ pub(crate) fn removal_note() -> String {
 /// Called once a second by the sweep; does its work on a thread of its own
 /// (hundreds of thousands of pages), once after each burst of loads.
 pub(crate) fn trim() {
+    super::prepared::trim_preloaded();
     let (at, len) = (
         VIEW[0].load(Ordering::Relaxed),
         VIEW[1].load(Ordering::Relaxed),
@@ -407,7 +408,10 @@ pub(crate) fn trim() {
     };
     if std::thread::Builder::new()
         .name("victory-library-trim".into())
-        .spawn(work)
+        .spawn(move || {
+            crate::cores::pin_background_worker("victory-library-trim");
+            work();
+        })
         .is_err()
     {
         TRIMMED.store(false, Ordering::Relaxed);
@@ -446,8 +450,19 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+const EARLY_LOCK: &str = "early-pipelines.lock";
+/// Bundled first-use pipeline keys from boot + title + downtown (RT & non-RT),
+/// ordered by first use so fresh installs warm & preload the active subset first.
+pub(super) const SEED_EARLY: &str = include_str!("../../../../config/early-pipelines.seed.txt");
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
+
+pub(super) fn seed_early_keys() -> impl Iterator<Item = &'static str> {
+    SEED_EARLY
+        .lines()
+        .map(str::trim)
+        .filter(|k| k.len() == 32 && k.bytes().all(|c| c.is_ascii_hexdigit()))
+}
 
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
@@ -643,6 +658,7 @@ pub(crate) fn pipeline(
     };
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
+        let _heavy = super::make::acquire_heavy_compile();
         let _call = call("make", name);
         create()?
     };
@@ -692,6 +708,7 @@ fn writer() -> Option<&'static SyncSender<Write>> {
             std::thread::Builder::new()
                 .name("victory-pipeline-cache".into())
                 .spawn(move || {
+                    crate::cores::pin_background_worker("victory-pipeline-cache");
                     let mut deadline = Instant::now() + Duration::from_secs(5);
                     loop {
                         let now = Instant::now();
@@ -828,7 +845,7 @@ fn write_cache(dir: &std::path::Path) {
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(order_file()), order.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_early_locked(dir, &used));
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -991,6 +1008,37 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
+/// Merges `used` with any keys already on disk in `early-pipelines.txt` under a
+/// sibling lock file (`early-pipelines.lock`), then writes atomically so
+/// concurrent/sequential processes never lose newly observed keys.
+fn write_early_locked(dir: &std::path::Path, used: &[String]) -> std::io::Result<()> {
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(EARLY_LOCK))?;
+    lock_file.lock()?;
+    let path = dir.join(EARLY_FILE);
+    let mut merged: HashSet<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() == 32 && l.bytes().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    for key in used {
+        if merged.len() >= EARLY_MAX {
+            break;
+        }
+        merged.insert(key.clone());
+    }
+    let mut out: Vec<String> = merged.into_iter().collect();
+    out.sort_unstable();
+    let res = write_atomically(&path, out.join("\n").as_bytes());
+    let _ = lock_file.unlock();
+    res
+}
+
 fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
@@ -998,11 +1046,18 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .get()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed
+        let mut set: HashSet<String> = listed
             .lines()
+            .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(str::to_owned)
             .collect();
+        for key in seed_early_keys() {
+            if set.len() >= EARLY_MAX {
+                break;
+            }
+            set.insert(key.to_owned());
+        }
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
         *used = Some(set);
     }
@@ -1014,7 +1069,7 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-fn order_file() -> &'static str {
+pub(super) fn order_file() -> &'static str {
     match crate::console::current() {
         crate::console::Console::SeriesS => "first-use-s.txt",
         crate::console::Console::SeriesX => "first-use-x.txt",

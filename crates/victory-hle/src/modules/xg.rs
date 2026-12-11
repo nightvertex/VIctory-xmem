@@ -13,7 +13,9 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use victory_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
+use victory_formats::texture::{
+    Dimension, Error, LAYOUT_SWIZZLE, Layout, MAX_REPORTED_MIPS, MipReport, Resource, Texture,
+};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -40,31 +42,27 @@ pub(crate) struct ResourceDesc {
 }
 const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
-const SWIZZLED: u32 = 0x100;
-const ROW_MAJOR: u32 = 1;
-const ALLOW_RENDER_TARGET: u32 = 1;
-const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
+const TEXTURE_2D: u32 = 3;
 const TEXTURE_3D: u32 = 4;
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
-fn suggested(desc: &ResourceDesc) -> Swizzle {
-    if desc.dimension == TEXTURE_1D {
-        Swizzle::LINEAR
-    } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
-        Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
-        Swizzle::SW_64KB_R_X
-    } else {
-        Swizzle::SW_4KB_S
-    }
+fn resource(desc: &ResourceDesc) -> Option<Resource> {
+    Some(Resource {
+        dimension: match desc.dimension {
+            TEXTURE_1D => Dimension::Tex1d,
+            TEXTURE_2D => Dimension::Tex2d,
+            TEXTURE_3D => Dimension::Tex3d,
+            _ => return None,
+        },
+        width: u32::try_from(desc.width).ok()?,
+        height: desc.height,
+        depth_or_array: u32::from(desc.depth_or_array),
+        mips: u32::from(desc.mips),
+        format: desc.format,
+        samples: desc.samples,
+        layout: desc.layout,
+        flags: desc.flags,
+    })
 }
 
 /// `(desc, flags, out layout)`; the title passes flags 0 and puts the
@@ -76,9 +74,9 @@ pub(crate) extern "system" fn XGSuggestSwizzleMode(
 ) -> HRESULT {
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
-    match unsafe { (desc.as_ref(), out.as_mut()) } {
-        (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
+    match unsafe { (desc.as_ref().and_then(resource), out.as_mut()) } {
+        (Some(r), Some(out)) => {
+            *out = LAYOUT_SWIZZLE | r.pick().0;
             S_OK
         }
         _ => E_INVALIDARG,
@@ -135,38 +133,8 @@ pub(crate) extern "system" fn XGCreateTextureComputer(
 }
 
 fn texture(desc: &ResourceDesc) -> Option<Texture> {
-    let dimension = match desc.dimension {
-        TEXTURE_1D => Dimension::Tex1d,
-        3 => Dimension::Tex2d,
-        TEXTURE_3D => Dimension::Tex3d,
-        _ => return None,
-    };
-    let swizzle = match desc.layout {
-        0 => suggested(desc),
-        ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
-    };
-    let texture = Texture::for_gpu(
-        &TextureDesc {
-            dimension,
-            width: u32::try_from(desc.width).ok()?,
-            height: desc.height,
-            depth_or_array: u32::from(desc.depth_or_array),
-            mips: u32::from(desc.mips),
-            format: desc.format,
-            samples: desc.samples.max(1),
-            swizzle,
-        },
-        victory_gpu::console::current().pipes(),
-        0,
-    )
-    .ok()?;
-    // The layout struct has room for 15 mips.
-    (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
+    Texture::of(&resource(desc)?, victory_gpu::console::current().pipes()).ok()
 }
-
-const MIPS: usize = 15;
 
 /// One mip in the layout the title reads (offsets 0x00, 0x08, 0x10 and
 /// 0x1c are read by the title; the rest follow the library's
@@ -206,7 +174,7 @@ pub(crate) struct PlaneOut {
     pub element_bytes: u32,
     pub standard_mips: u32,
     pub tail_mips: u32,
-    pub mips: [MipOut; MIPS],
+    pub mips: [MipOut; MAX_REPORTED_MIPS],
 }
 
 #[repr(C)]
@@ -223,60 +191,27 @@ const _: () = assert!(size_of::<MipOut>() == 0x70);
 const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
 const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
 
-/// The mode a tail mip is reported in: the 256-byte one of its kind (3 for
-/// the render kind, which GFX10 lacks), the depth mode itself.
-fn tail_swizzle(swizzle: Swizzle) -> u32 {
-    match swizzle.0 {
-        2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
-        23 | 27 => 3,
-        24 => swizzle.0,
-        _ => Swizzle::SW_256B_S.0,
-    }
-}
-
-fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
-    let m = &l.mips[i];
-    let bpe = u64::from(l.desc.element_bytes);
-    let block = l.desc.block;
-    let three_d = desc.dimension == TEXTURE_3D;
-    let array = u32::from(desc.depth_or_array).max(1);
-    let mut out = MipOut {
-        pitch_texels: m.pitch * block,
-        pitch_bytes: m.pitch * l.desc.element_bytes,
-        padded: [m.pitch, m.rows, if three_d { m.depth_pitch } else { array }],
-        elements: [m.width, m.height],
-        texels: [((desc.width >> i) as u32).max(1), (desc.height >> i).max(1)],
-        depth_or_array: if three_d { m.depth } else { array },
-        samples: l.desc.samples,
-        slice_depth: l.block[2],
-        ..MipOut::default()
-    };
-    let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
-    let depth = u64::from(if three_d { m.depth_pitch } else { 1 });
-    match m.tail {
-        None => {
-            out.offset = m.offset;
-            out.slice_size = slice * u64::from(l.desc.samples);
-            out.size = out.slice_size * depth;
-            out.alignment = l.alignment as u32;
-            out.swizzle = l.desc.swizzle.0;
-        }
-        Some(t) => {
-            out.in_tail = 1;
-            out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
-            if l.thick {
-                // A 3D tail mip is placed by position, not by offset.
-                out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
-            } else {
-                out.offset = u64::from(t.offset);
-                out.slice_size = slice;
-            }
-            out.size = out.slice_size * depth;
+impl From<&MipReport> for MipOut {
+    fn from(m: &MipReport) -> MipOut {
+        MipOut {
+            size: m.size,
+            offset: m.offset,
+            slice_size: m.slice_size,
+            pitch_texels: m.pitch_texels,
+            pitch_bytes: m.pitch_bytes,
+            alignment: m.alignment,
+            padded: m.padded,
+            elements: m.elements,
+            texels: m.texels,
+            depth_or_array: m.depth_or_array,
+            samples: m.samples,
+            swizzle: m.swizzle,
+            bank_rotation: m.bank_rotation,
+            slice_depth: m.slice_depth,
+            in_tail: u32::from(m.in_tail),
+            tail_position: m.tail[0] | m.tail[1] << 11 | m.tail[2] << 22,
         }
     }
-    out
 }
 
 extern "system" fn add_ref(this: This) -> u32 {
@@ -304,31 +239,23 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
         out.write_bytes(0, 1);
         &mut *out
     };
-    out.size = c.texture.size;
-    out.alignment = c.texture.alignment;
-    out.mips = c.mips;
-    out.planes = c.texture.planes.len() as u32;
+    let report = c.texture.report();
+    out.size = report.size;
+    out.alignment = report.alignment;
+    out.mips = report.mips;
+    out.planes = report.planes.len() as u32;
     out.dimension = c.desc.dimension;
-    // The library calls a depth plane "depth" only beside stencil or
-    // without mips.
-    let depth =
-        c.desc.flags & ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
-    for (plane, p) in out.plane.iter_mut().zip(&c.texture.planes) {
-        let l = &p.layout;
-        plane.usage = match (p.stencil, depth) {
-            (true, _) => 8,
-            (false, true) => 7,
-            (false, false) => 1,
-        };
-        plane.size = l.size;
-        plane.slice_size = l.slice_size;
+    for (plane, p) in out.plane.iter_mut().zip(&report.planes) {
+        plane.usage = p.usage;
+        plane.size = p.size;
+        plane.slice_size = p.slice_size;
         plane.offset = p.offset;
-        plane.alignment = l.alignment;
-        plane.element_bytes = l.desc.element_bytes;
-        plane.standard_mips = l.first_tail_mip;
-        plane.tail_mips = c.mips - l.first_tail_mip;
-        for (i, mip) in plane.mips.iter_mut().take(l.mips.len()).enumerate() {
-            *mip = mip_out(&c.desc, l, i);
+        plane.alignment = p.alignment;
+        plane.element_bytes = p.element_bytes;
+        plane.standard_mips = p.standard_mips;
+        plane.tail_mips = p.tail_mips;
+        for (mip, m) in plane.mips.iter_mut().zip(&p.mips) {
+            *mip = m.into();
         }
     }
     S_OK
@@ -338,6 +265,7 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
 /// tiled bytes and the linear bytes the copy touches.
 struct CopyArgs<'a> {
     layout: &'a Layout,
+    offset: u64,
     mip: u32,
     slice: u32,
     tiled: usize,
@@ -351,7 +279,7 @@ fn copy_args(
     row: u32,
     depth: u32,
 ) -> Option<CopyArgs<'_>> {
-    let p = c.texture.planes.get(plane as usize)?;
+    let p = c.texture.plane(plane)?;
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
     let m = l.mips.get(mip as usize)?;
@@ -360,6 +288,7 @@ fn copy_args(
     let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
     Some(CopyArgs {
         layout: l,
+        offset: p.offset,
         mip,
         slice,
         tiled: (p.offset + l.size) as usize,
@@ -392,7 +321,7 @@ extern "system" fn copy_into(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
+    let offset = a.offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -429,7 +358,7 @@ extern "system" fn copy_from(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
+    let offset = a.offset as usize;
     // SAFETY: the title's memory holds the whole texture and its rows.
     let (tiled, linear) = unsafe {
         (
@@ -560,12 +489,12 @@ extern "system" fn element_offset(
         // SAFETY: the caller passes room for the bit position or null.
         unsafe { bit.write(0) };
     }
-    let Some(p) = computer(this).texture.planes.get(plane as usize) else {
+    let Some(p) = computer(this).texture.plane(plane) else {
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
     match p.layout.offset(mip, x, y, z) {
-        Ok(at) => p.offset + at,
+        Ok(at) => at,
         Err(e) => {
             tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
             0
@@ -663,14 +592,17 @@ mod tests {
         let mut d = desc(256, 256, 1, 98, 0);
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
         assert_eq!(out, 0x105);
-        d.flags = ALLOW_RENDER_TARGET;
+        d.flags = victory_formats::texture::RENDER_TARGET;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x11b);
-        d.flags = ALLOW_DEPTH_STENCIL;
+        d.flags = victory_formats::texture::DEPTH_STENCIL;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x118);
-        // A 1D texture has no tiled layout, whatever its use.
+        // A 1D depth target is tiled; other 1D textures are linear.
         d.dimension = TEXTURE_1D;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x118);
+        d.flags = victory_formats::texture::RENDER_TARGET;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x100);
     }

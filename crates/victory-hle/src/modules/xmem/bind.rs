@@ -35,8 +35,8 @@ fn compatible(first: &Op, next: &Op, n: usize) -> bool {
         }
 }
 
-pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
-    let mut ops = ops.into_iter().peekable();
+pub(super) fn apply(physical: &mut Physical, ops: &mut Vec<Op>) -> bool {
+    let mut ops = ops.drain(..).peekable();
     let mut groups: Vec<(Vec<Op>, Mode)> = Vec::new();
     while let Some(first) = ops.next() {
         let kind = mode(physical, &first);

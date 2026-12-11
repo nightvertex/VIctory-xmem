@@ -108,6 +108,7 @@ The trace needs the user's sudo: `sudo ./local/perf/wine-trace.sh --check`, then
 - `.claude/session-summary.md`: overwrite its "Latest session" at the end of the session, in the session's last commit. Keep it short: the figures and the reasoning belong in the record.
 - `.claude/memory/corrections.tsv`: when the user or a review corrects how the work was done, append one line (date, what went wrong, the correction and where it is now written down), and write the rule into this file.
 - A new switch gets a row in `README.md`, and one in `run.conf.default` if the `F1` menu is to show it.
+- First-party sibling repositories maintained by the same authors are not third-party: keep existing entries in `THIRD-PARTY.md` as they are, do not add new entries for them, and do not cite them or their PR numbers in docs or commit messages.
 
 ## Commits
 

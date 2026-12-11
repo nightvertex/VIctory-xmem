@@ -80,6 +80,15 @@ pub fn track_shader_use() {
     victory_gpu::shader_cache::track_used();
 }
 
+/// Records a completed `victory shaders` precompile pass in the shader cache
+/// directory so multi-branch caches remember each verified translator set.
+pub fn mark_shaders_complete(count: usize) {
+    #[cfg(windows)]
+    victory_gpu::shader_cache::mark_precompile_complete(count);
+    #[cfg(not(windows))]
+    let _ = count;
+}
+
 /// The cached translations not met since [`track_shader_use`] and last
 /// written `older` ago and more, with their bytes.
 pub fn unused_shaders(older: std::time::Duration) -> Vec<(std::path::PathBuf, u64)> {

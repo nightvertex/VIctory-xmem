@@ -186,8 +186,23 @@ fn version_number(file: &str) -> Option<u64> {
     (n > 0 && format!("v{n}") == file).then_some(n)
 }
 
+/// Metadata alone does not show a blob held without sharing on Windows; the
+/// open is the check, and the test seam fails it as a sharing denial would.
+fn blob_readable(path: &Path) -> std::io::Result<bool> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    if tests::OPEN_FAILS.with(std::cell::Cell::get) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    std::fs::File::open(path)?;
+    Ok(true)
+}
+
 /// The names in version folder `dir`: container, display, blobs; `None` if
-/// its manifest is missing or does not parse.
+/// its manifest is missing or does not parse, or a blob is not a file. Only a
+/// confirmed absence makes a version incomplete; any other error is returned.
 fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     let bytes = match std::fs::read(dir.join(MANIFEST)) {
         Ok(bytes) => bytes,
@@ -198,14 +213,23 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
         return Ok(None);
     };
     let blobs = names.split_off(2);
+    for index in 0..blobs.len() {
+        match blob_readable(&dir.join(index.to_string())) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
     let [name, display] = <[String; 2]>::try_from(names).expect("two names, checked by the parser");
     Ok(Some((name, display, blobs)))
 }
 
-/// The container's newest readable committed version, if any. Removes what
+/// The container's newest complete committed version, if any. Removes what
 /// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// An incomplete newer folder is neither taken nor removed, and never costs
+/// the version below it; an error other than a confirmed absence stops before
+/// any removal.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
@@ -213,7 +237,11 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // An unfinished version is never read, and a file another program
+            // holds (virus scanner, backup) must not make the container unreadable.
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::debug!(dir = %entry.path().display(), %e, "an unfinished save version stays for now");
+            }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -230,8 +258,13 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        // A file another program holds fails the removal; that must not fail
+        // the container, the newest complete version.
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            let path = dir.join(format!("v{old}"));
+            if let Err(e) = std::fs::remove_dir_all(&path) {
+                tracing::info!(dir = %path.display(), %e, "an older save version stays for now; it goes at a later save");
+            }
         }
         return Ok(Some(Version {
             dir: version,
@@ -241,10 +274,10 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             blobs,
         }));
     }
-    // Versions exist but none reads: keep them all, and refuse.
+    // Versions exist but none is complete: keep them all, and refuse.
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
-        "no save version has a readable manifest",
+        "no complete save version found",
     ))
 }
 
@@ -262,6 +295,16 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
 fn step() {
     #[cfg(test)]
     tests::crash_point();
+}
+
+/// NTFS allows 1024 links to a file; a test can make the link fail on its own thread.
+fn link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::LINK_FAILS.with(std::cell::Cell::get) {
+        tests::LINKS_FAILED.with(|n| n.set(n.get() + 1));
+        return Err(std::io::ErrorKind::TooManyLinks.into());
+    }
+    std::fs::hard_link(from, to)
 }
 
 /// A blob of a new version: new data, or the previous version's file.
@@ -294,7 +337,7 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => {
-                std::fs::hard_link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
+                link(from, &path).or_else(|_| write(path, &std::fs::read(from)?))?
             }
         }
         step();
@@ -339,15 +382,21 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
     let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
     if !done {
-        let display = std::fs::read_to_string(old.join(".display")).unwrap_or_default();
-        let mut blobs: Vec<(String, Vec<u8>)> = std::fs::read_dir(old)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let blob = decode(e.file_name().to_str()?)?;
-                Some((blob, std::fs::read(e.path()).ok()?))
-            })
-            .collect();
+        let display = match std::fs::read_to_string(old.join(".display")) {
+            Ok(display) => display,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => return None,
+        };
+        // A blob that does not read now (another program holds it) keeps the
+        // old folder for a later try: it is removed below.
+        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
+        for e in std::fs::read_dir(old).ok()? {
+            let e = e.ok()?;
+            let Some(blob) = e.file_name().to_str().and_then(decode) else {
+                continue;
+            };
+            blobs.push((blob, std::fs::read(e.path()).ok()?));
+        }
         blobs.sort();
         let sources: Vec<_> = blobs
             .iter()
@@ -951,7 +1000,7 @@ extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const SUBMIT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<30> = Methods([
+static VTABLE: Methods<41> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -982,6 +1031,17 @@ static VTABLE: Methods<30> = Methods([
     missing::<27> as *const (),        // 0xd8 submit (blocking)
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
+    missing::<30> as *const (),
+    missing::<31> as *const (),
+    missing::<32> as *const (),
+    missing::<33> as *const (),
+    missing::<34> as *const (),
+    missing::<35> as *const (),
+    missing::<36> as *const (),
+    missing::<37> as *const (),
+    missing::<38> as *const (),
+    missing::<39> as *const (),
+    missing::<40> as *const (),
 ]);
 
 #[cfg(test)]
@@ -1002,6 +1062,12 @@ mod tests {
     }
 
     static STEPS: AtomicU32 = AtomicU32::new(0);
+
+    thread_local! {
+        pub(super) static LINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static LINKS_FAILED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        pub(super) static OPEN_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     /// In a child process of the crash test, stops for good at the step
     /// `VICTORY_SAVE_STOP` names and says so.
@@ -1568,5 +1634,55 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    #[test]
+    fn missing_blob_in_newer_version_falls_back_while_locked_blob_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+            S_OK
+        );
+        let slot = container_dir(root, "Slot");
+        // Create v2 with a valid manifest naming two blobs, but delete blob 1.
+        let v2 = slot.join("v2");
+        std::fs::create_dir(&v2).unwrap();
+        std::fs::write(v2.join("0"), b"new a").unwrap();
+        std::fs::write(v2.join(MANIFEST), manifest("Slot", "two", &["a", "b"])).unwrap();
+        assert_eq!(state(root), old_state());
+        assert!(slot.join("v1").is_dir());
+
+        // When a blob exists on disk but fails to open (e.g. sharing denial),
+        // current() returns an error instead of falling back or deleting v1.
+        std::fs::write(v2.join("1"), b"new b").unwrap();
+        OPEN_FAILS.with(|f| f.set(true));
+        let denied = current(&slot);
+        OPEN_FAILS.with(|f| f.set(false));
+        assert!(denied.is_err());
+        assert!(slot.join("v1").is_dir());
+    }
+
+    #[test]
+    fn hard_link_failure_falls_back_to_copying_kept_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+            S_OK
+        );
+        LINKS_FAILED.with(|n| n.set(0));
+        LINK_FAILS.with(|f| f.set(true));
+        let hr = update(root, "two", &[("a", Some("new a"))]);
+        LINK_FAILS.with(|f| f.set(false));
+        assert_eq!(hr, S_OK);
+        assert_eq!(LINKS_FAILED.with(std::cell::Cell::get), 1);
+        assert_eq!(
+            state(root),
+            Some((
+                "two".into(),
+                vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
+            ))
+        );
     }
 }

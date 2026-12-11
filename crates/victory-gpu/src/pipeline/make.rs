@@ -161,6 +161,10 @@ impl Pending {
         &self.key
     }
 
+    fn container_bytes(&self) -> usize {
+        self.shaders.iter().map(|s| s.container.len()).sum()
+    }
+
     fn make(&self) {
         // Not through `OnceLock::get_or_init`: a worker the driver's compiler
         // crashed under stays inside the call for good (see [`guard_start`]),
@@ -173,6 +177,8 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
+                let is_slow = super::library::slow(&self.key);
+                let _weight = CurrentWeight::enter(is_slow, self.container_bytes());
                 let made = super::prepared::restoring(&self.key, || match &self.base {
                     None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
                     Some(base) if self.coverage => self.make_coverage(base),
@@ -750,6 +756,198 @@ const MAKING: u8 = 3;
 /// dropping up to 2,900 draws a frame (run shaders-1).
 const SLOW_LIMIT: usize = 4;
 
+/// Total shader container size above which a cold compile is gated by RSS
+/// headroom even before `slow-pipelines.txt` has seen it (~top 2.5% of title
+/// shaders; adapted from PengVIn #1562 / #2005 / #2012).
+const HEAVY_CONTAINER_BYTES: usize = 48 << 10;
+const HEAVY_CHARGE_MIN: u64 = 64 << 20;
+const HEAVY_CHARGE_MAX: u64 = 512 << 20;
+const HEAVY_RAM_RESERVE: u64 = 2 << 30;
+const HEAVY_RSS_RECHECK: Duration = Duration::from_millis(100);
+const HEAVY_STARVATION_GUARD: Duration = Duration::from_secs(30);
+
+thread_local! {
+    static CURRENT_WEIGHT: std::cell::Cell<(bool, usize)> = const { std::cell::Cell::new((false, 0)) };
+    static HEAVY_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct CurrentWeight((bool, usize));
+
+impl CurrentWeight {
+    fn enter(is_slow: bool, container_bytes: usize) -> Self {
+        let prev = CURRENT_WEIGHT.replace((is_slow, container_bytes));
+        Self(prev)
+    }
+}
+
+impl Drop for CurrentWeight {
+    fn drop(&mut self) {
+        CURRENT_WEIGHT.set(self.0);
+    }
+}
+
+fn heavy_charge(container_bytes: usize) -> u64 {
+    (container_bytes as u64)
+        .saturating_mul(4096)
+        .clamp(HEAVY_CHARGE_MIN, HEAVY_CHARGE_MAX)
+}
+
+fn heavy_max_permits(total_ram: Option<u64>, workers: usize) -> usize {
+    const GIB: u64 = 1 << 30;
+    let tier = match total_ram {
+        None => 2,
+        Some(b) if b <= 24 * GIB => 2,
+        Some(b) if b <= 40 * GIB => 4,
+        Some(_) => 8,
+    };
+    tier.min((workers / 2).max(1)).max(1)
+}
+
+fn heavy_can_admit(
+    held_count: usize,
+    held_bytes: u64,
+    charge: u64,
+    avail_ram: Option<u64>,
+    working_set: Option<u64>,
+    total_ram: Option<u64>,
+    max_permits: usize,
+    waited: Duration,
+) -> bool {
+    if held_count == 0 {
+        return true;
+    }
+    if held_count >= max_permits.max(1) {
+        return false;
+    }
+    if waited >= HEAVY_STARVATION_GUARD {
+        return true;
+    }
+    // Check working-set ceiling (75% of total RAM) if both are readable.
+    if let (Some(ws), Some(total)) = (working_set, total_ram) {
+        let ceiling = total.saturating_mul(3) / 4;
+        if ws.saturating_add(held_bytes).saturating_add(charge) > ceiling {
+            return false;
+        }
+    }
+    match avail_ram {
+        Some(avail) => avail >= HEAVY_RAM_RESERVE.saturating_add(held_bytes).saturating_add(charge),
+        None => held_count < max_permits.min(2),
+    }
+}
+
+#[derive(Default)]
+struct HeavyState {
+    count: usize,
+    bytes: u64,
+    next_ticket: u64,
+    line: VecDeque<u64>,
+}
+
+struct HeavyGate {
+    state: Mutex<HeavyState>,
+    changed: Condvar,
+    max_permits: usize,
+}
+
+impl HeavyGate {
+    fn new(max_permits: usize) -> Self {
+        Self {
+            state: Mutex::new(HeavyState::default()),
+            changed: Condvar::new(),
+            max_permits: max_permits.max(1),
+        }
+    }
+
+    fn acquire_with(
+        &self,
+        charge: u64,
+        avail: impl Fn() -> Option<u64>,
+        working_set: impl Fn() -> Option<u64>,
+        total: impl Fn() -> Option<u64>,
+    ) -> HeavyGuard<'_> {
+        let started = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ticket: Option<u64> = None;
+        loop {
+            let is_front = ticket.map_or(st.line.is_empty(), |t| st.line.front() == Some(&t));
+            if is_front
+                && heavy_can_admit(
+                    st.count,
+                    st.bytes,
+                    charge,
+                    avail(),
+                    working_set(),
+                    total(),
+                    self.max_permits,
+                    started.elapsed(),
+                )
+            {
+                if let Some(t) = ticket {
+                    st.line.retain(|&w| w != t);
+                    self.changed.notify_all();
+                }
+                st.count += 1;
+                st.bytes = st.bytes.saturating_add(charge);
+                return HeavyGuard { gate: self, charge };
+            }
+            if ticket.is_none() {
+                let t = st.next_ticket;
+                st.next_ticket += 1;
+                st.line.push_back(t);
+                ticket = Some(t);
+            }
+            st = self
+                .changed
+                .wait_timeout(st, HEAVY_RSS_RECHECK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+pub(super) struct HeavyGuard<'a> {
+    gate: &'a HeavyGate,
+    charge: u64,
+}
+
+impl Drop for HeavyGuard<'_> {
+    fn drop(&mut self) {
+        HEAVY_HELD.set(false);
+        let mut st = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.count = st.count.saturating_sub(1);
+        st.bytes = st.bytes.saturating_sub(self.charge);
+        self.gate.changed.notify_all();
+    }
+}
+
+fn heavy_gate() -> &'static HeavyGate {
+    static GATE: OnceLock<HeavyGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        let workers = worker_count(std::thread::available_parallelism().map_or(2, |n| n.get()));
+        let permits = heavy_max_permits(crate::host::total_physical_ram(), workers);
+        HeavyGate::new(permits)
+    })
+}
+
+/// Acquires an RSS-gated heavy compile permit when the pipeline currently
+/// compiling on this worker is marked slow or has large shader containers.
+/// Cache hits (`.pso` / pipeline library restores) never call this.
+pub(super) fn acquire_heavy_compile() -> Option<HeavyGuard<'static>> {
+    let (is_slow, container_bytes) = CURRENT_WEIGHT.get();
+    if (!is_slow && container_bytes < HEAVY_CONTAINER_BYTES) || HEAVY_HELD.get() {
+        return None;
+    }
+    let charge = heavy_charge(container_bytes.max(HEAVY_CONTAINER_BYTES));
+    let guard = heavy_gate().acquire_with(
+        charge,
+        crate::host::available_physical_ram,
+        crate::host::process_working_set_bytes,
+        crate::host::total_physical_ram,
+    );
+    HEAVY_HELD.set(true);
+    Some(guard)
+}
+
 struct Ahead {
     entries: BTreeMap<(u32, u64), Arc<Pending>>,
     seq: u64,
@@ -811,7 +1009,8 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, super::library::slow(&p.key))
+        let heavy = super::library::slow(&p.key) || p.container_bytes() >= HEAVY_CONTAINER_BYTES;
+        self.push_as(p, priority, heavy)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -898,9 +1097,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
 const SCREEN_WORKERS: usize = 2;
 
 fn next(screens_only: bool) -> (Arc<Pending>, bool) {
+    let slow_limit = heavy_gate().max_permits.min(SLOW_LIMIT);
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(item) = queue.pop(screens_only, SLOW_LIMIT) {
+        if let Some(item) = queue.pop(screens_only, slow_limit) {
             return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1135,5 +1335,77 @@ mod tests {
         assert!(queue.pop(true, 1).is_none());
         let (p, urgent) = queue.pop(false, 1).unwrap();
         assert!(Arc::ptr_eq(&p, &world) && urgent);
+    }
+
+    #[test]
+    fn heavy_compile_admission_respects_ram_and_starvation_guard() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        // Tiering by total host RAM.
+        assert_eq!(heavy_max_permits(Some(16 * GIB), 16), 2);
+        assert_eq!(heavy_max_permits(Some(32 * GIB), 16), 4);
+        assert_eq!(heavy_max_permits(Some(64 * GIB), 16), 8);
+        assert_eq!(heavy_max_permits(Some(64 * GIB), 6), 3);
+
+        // Charge scales with container size and clamps cleanly.
+        assert_eq!(heavy_charge(0), 64 * MIB);
+        assert_eq!(heavy_charge(64 << 10), 256 * MIB);
+        assert_eq!(heavy_charge(1 << 20), 512 * MIB);
+
+        // First compile is always admitted even with tight RAM.
+        assert!(heavy_can_admit(
+            0,
+            0,
+            512 * MIB,
+            Some(512 * MIB),
+            Some(30 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::ZERO
+        ));
+        // Second compile blocked when available RAM is below reserve + held + charge.
+        assert!(!heavy_can_admit(
+            1,
+            256 * MIB,
+            256 * MIB,
+            Some(2 * GIB),
+            Some(4 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::ZERO
+        ));
+        // Admitted when headroom is sufficient.
+        assert!(heavy_can_admit(
+            1,
+            256 * MIB,
+            256 * MIB,
+            Some(4 * GIB),
+            Some(4 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::ZERO
+        ));
+        // Starvation guard admits after 30 s while under max_permits.
+        assert!(heavy_can_admit(
+            1,
+            256 * MIB,
+            256 * MIB,
+            Some(512 * MIB),
+            Some(30 * GIB),
+            Some(32 * GIB),
+            4,
+            Duration::from_secs(30)
+        ));
+        // Hard cap never exceeded even past starvation guard.
+        assert!(!heavy_can_admit(
+            4,
+            1024 * MIB,
+            256 * MIB,
+            Some(32 * GIB),
+            Some(2 * GIB),
+            Some(64 * GIB),
+            4,
+            Duration::from_secs(60)
+        ));
     }
 }

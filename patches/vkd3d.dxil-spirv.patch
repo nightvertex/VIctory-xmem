@@ -1,8 +1,28 @@
 diff --git a/dxil_converter.cpp b/dxil_converter.cpp
-index 9ef03a6..347fb6a 100644
+index 9ef03a6..10e1319 100644
 --- a/dxil_converter.cpp
 +++ b/dxil_converter.cpp
-@@ -3608,7 +3608,9 @@ bool Converter::Impl::emit_global_heaps()
+@@ -1180,6 +1180,19 @@ void Converter::Impl::emit_non_semantic_signal_quirk(ShaderQuirk quirk)
+ 	b.addExternal(std::move(inst));
+ }
+ 
++void Converter::Impl::emit_non_semantic_preclamped_heap_bounds(uint32_t res_bytes, uint32_t smp_bytes)
++{
++	auto &b = spirv_module.get_builder();
++	b.addExtension("SPV_KHR_non_semantic_info");
++	spv::Id ext = b.import("NonSemantic.dxil-spirv.quirks");
++	auto inst = std::make_unique<spv::Instruction>(b.getUniqueId(), b.makeVoidType(), spv::OpExtInst);
++	inst->addIdOperand(ext);
++	inst->addImmediateOperand(100);
++	inst->addIdOperand(b.makeUintConstant(res_bytes));
++	inst->addIdOperand(b.makeUintConstant(smp_bytes));
++	b.addExternal(std::move(inst));
++}
++
+ void Converter::Impl::emit_non_semantic_all_resources_bound()
+ {
+ 	auto &b = spirv_module.get_builder();
+@@ -3608,7 +3621,9 @@ bool Converter::Impl::emit_global_heaps()
  			}
  
  			if (annotation->resource_kind == DXIL::ResourceKind::StructuredBuffer ||
@@ -13,18 +33,318 @@ index 9ef03a6..347fb6a 100644
  			{
  				// In case there is aliasing through different declarations,
  				// we cannot emit NonWritable or NonReadable safely. Assume full read-write.
+@@ -8745,7 +8760,12 @@ CFGNode *Converter::Impl::convert_function(const Vector<llvm::BasicBlock *> &vis
+ 					node->ir.terminator.true_block = bb_map[inst->getSuccessor(0)]->node;
+ 					node->ir.terminator.false_block = bb_map[inst->getSuccessor(1)]->node;
+ 
+-					if (options.branch_control.use_shader_metadata)
++					if (inst->getMetadata("victory.dont_flatten"))
++					{
++						node->ir.terminator.force_branch = true;
++						node->ir.terminator.force_flatten = false;
++					}
++					else if (options.branch_control.use_shader_metadata)
+ 					{
+ 						auto *branch_meta = inst->getMetadata("dx.controlflow.hints");
+ 						if (branch_meta && branch_meta->getNumOperands() >= 3)
+@@ -9407,6 +9427,9 @@ ConvertedFunction Converter::Impl::convert_entry_point()
+ 	if (options.quirks.non_semantic_signal_concurrent_workgroup)
+ 		emit_non_semantic_signal_quirk(ShaderQuirk::NonSemanticSignalConcurrentWorkgroup);
+ 
++	if (options.preclamped_res_heap_bytes || options.preclamped_smp_heap_bytes)
++		emit_non_semantic_preclamped_heap_bounds(options.preclamped_res_heap_bytes, options.preclamped_smp_heap_bytes);
++
+ 	// Some execution modes depend on other execution modes, so handle that here.
+ 	if (!emit_execution_modes_late())
+ 		return result;
+@@ -10187,6 +10210,14 @@ void Converter::Impl::set_option(const OptionBase &cap)
+ 		break;
+ 	}
+ 
++	case Option::PreclampedHeapBounds:
++	{
++		auto &c = static_cast<const OptionPreclampedHeapBounds &>(cap);
++		options.preclamped_res_heap_bytes = c.resource_heap_bytes;
++		options.preclamped_smp_heap_bytes = c.sampler_heap_bytes;
++		break;
++	}
++
+ 	default:
+ 		break;
+ 	}
+diff --git a/dxil_converter.hpp b/dxil_converter.hpp
+index 3b388de..91ed7f3 100644
+--- a/dxil_converter.hpp
++++ b/dxil_converter.hpp
+@@ -289,6 +289,7 @@ enum class Option : uint32_t
+ 	ShaderAbort = 55,
+ 	ConservativeSSBOVectorization = 56,
+ 	// 57 is removed.
++	PreclampedHeapBounds = 58,
+ 	Count
+ };
+ 
+@@ -962,6 +963,17 @@ struct OptionConservativeSSBOVectorization : OptionBase
+ 	bool enabled = false;
+ };
+ 
++struct OptionPreclampedHeapBounds : OptionBase
++{
++	OptionPreclampedHeapBounds()
++		: OptionBase(Option::PreclampedHeapBounds)
++	{
++	}
++
++	uint32_t resource_heap_bytes = 0;
++	uint32_t sampler_heap_bytes = 0;
++};
++
+ struct DescriptorTableEntry
+ {
+ 	ResourceClass type;
+diff --git a/dxil_spirv_c.cpp b/dxil_spirv_c.cpp
+index 5ab6f4d..f6b740f 100644
+--- a/dxil_spirv_c.cpp
++++ b/dxil_spirv_c.cpp
+@@ -1567,6 +1567,17 @@ dxil_spv_result dxil_spv_converter_add_option(dxil_spv_converter converter, cons
+ 		break;
+ 	}
+ 
++	case DXIL_SPV_OPTION_PRECLAMPED_HEAP_BOUNDS:
++	{
++		OptionPreclampedHeapBounds helper;
++		auto *bounds = reinterpret_cast<const dxil_spv_option_preclamped_heap_bounds *>(option);
++		helper.resource_heap_bytes = bounds->resource_heap_bytes;
++		helper.sampler_heap_bytes = bounds->sampler_heap_bytes;
++
++		converter->options.emplace_back(duplicate(helper));
++		break;
++	}
++
+ 	default:
+ 		return DXIL_SPV_ERROR_UNSUPPORTED_FEATURE;
+ 	}
+diff --git a/dxil_spirv_c.h b/dxil_spirv_c.h
+index 355aa50..f7b813a 100644
+--- a/dxil_spirv_c.h
++++ b/dxil_spirv_c.h
+@@ -508,6 +508,7 @@ typedef enum dxil_spv_option
+ 	DXIL_SPV_OPTION_SHADER_ABORT = 55,
+ 	DXIL_SPV_OPTION_CONSERVATIVE_SSBO_VECTORIZATION = 56,
+ 	DXIL_SPV_OPTION_LEGACY_STRUCTURIZER = 57, /* This is immediately deprecated and will be removed at some point. */
++	DXIL_SPV_OPTION_PRECLAMPED_HEAP_BOUNDS = 58,
+ 	DXIL_SPV_OPTION_INT_MAX = 0x7fffffff
+ } dxil_spv_option;
+ 
+@@ -928,6 +929,13 @@ typedef struct dxil_spv_option_legacy_structurizer
+ 	dxil_spv_bool enabled;
+ } dxil_spv_option_legacy_structurizer;
+ 
++typedef struct dxil_spv_option_preclamped_heap_bounds
++{
++	dxil_spv_option_base base;
++	uint32_t resource_heap_bytes;
++	uint32_t sampler_heap_bytes;
++} dxil_spv_option_preclamped_heap_bounds;
++
+ /* Gets the ABI version used to build this library. Used to detect API/ABI mismatches. */
+ DXIL_SPV_PUBLIC_API void dxil_spv_get_version(unsigned *major, unsigned *minor, unsigned *patch);
+ 
 diff --git a/opcodes/converter_impl.hpp b/opcodes/converter_impl.hpp
-index 690e765..508945a 100644
+index 690e765..af66c31 100644
 --- a/opcodes/converter_impl.hpp
 +++ b/opcodes/converter_impl.hpp
-@@ -714,6 +714,7 @@ struct Converter::Impl
+@@ -714,6 +714,10 @@ struct Converter::Impl
  	                                         spv::Id initializer, const char *name = nullptr);
  
  	spv::Id glsl_std450_ext = 0;
 +	spv::Id radv_bvh64_ext = 0;
++	spv::Id radv_alu_ext = 0;
++	spv::Id radv_tex_gather_ext = 0;
++	spv::Id radv_cube_raw_ext = 0;
  	spv::Id texture_sample_pos_lut_id = 0;
  	spv::Id rasterizer_sample_count_id = 0;
  	spv::Id shader_record_buffer_id = 0;
+@@ -882,6 +886,8 @@ struct Converter::Impl
+ 		bool mixed_dot_product_fp16_fp16_fp32 = false;
+ 		bool supports_float_controls2 = false;
+ 		bool conservative_ssbo_vectorization = false;
++		uint32_t preclamped_res_heap_bytes = 0;
++		uint32_t preclamped_smp_heap_bytes = 0;
+ 
+ 		struct
+ 		{
+@@ -1112,6 +1118,7 @@ struct Converter::Impl
+ 	Vector<NonSemanticDebugInfo> non_semantic_debug_info;
+ 	void emit_non_semantic_debug_info(const NonSemanticDebugInfo &info);
+ 	void emit_non_semantic_signal_quirk(ShaderQuirk quirk);
++	void emit_non_semantic_preclamped_heap_bounds(uint32_t res_bytes, uint32_t smp_bytes);
+ 	void emit_non_semantic_all_resources_bound();
+ 
+ 	bool type_can_relax_precision(const llvm::Type *type, bool known_integer_sign) const;
+diff --git a/opcodes/dxil/dxil_arithmetic.cpp b/opcodes/dxil/dxil_arithmetic.cpp
+index 78a2b94..c1045a8 100644
+--- a/opcodes/dxil/dxil_arithmetic.cpp
++++ b/opcodes/dxil/dxil_arithmetic.cpp
+@@ -1704,4 +1704,130 @@ bool emit_legacy_double_conv_instruction(spv::Op opcode, Converter::Impl &impl,
+ 	impl.add(op);
+ 	return true;
+ }
++
++bool emit_radv_alu_fma_f16_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 5)
++		return false;
++
++	uint32_t mode = 0;
++	if (!get_constant_operand(instruction, 4, &mode) || mode > 3)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_alu_ext)
++		impl.radv_alu_ext = builder.import("RADV.alu");
++
++	builder.addCapability(spv::CapabilityFloat16);
++	builder.addCapability(spv::CapabilityInt16);
++
++	spv::Id f16_type = builder.makeFloatType(16);
++	spv::Id u16_type = builder.makeUintType(16);
++
++	auto *ext_op = impl.allocate(spv::OpExtInst, f16_type);
++	ext_op->add_id(impl.radv_alu_ext);
++	ext_op->add_literal(3 + mode);
++	ext_op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++	ext_op->add_id(impl.get_id_for_value(instruction->getOperand(2)));
++	ext_op->add_id(impl.get_id_for_value(instruction->getOperand(3)));
++	impl.add(ext_op);
++
++	auto *bits = impl.allocate(spv::OpBitcast, u16_type);
++	bits->add_id(ext_op->id);
++	impl.add(bits);
++
++	auto *ext32 = impl.allocate(spv::OpUConvert, instruction);
++	ext32->add_id(bits->id);
++	impl.add(ext32);
++	return true;
++}
++
++bool emit_radv_alu_f2i_sat_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, bool is_signed)
++{
++	if (instruction->getNumOperands() < 2)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_alu_ext)
++		impl.radv_alu_ext = builder.import("RADV.alu");
++
++	auto *op = impl.allocate(spv::OpExtInst, instruction);
++	op->add_id(impl.radv_alu_ext);
++	op->add_literal(is_signed ? 7 : 8);
++	op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++	impl.add(op);
++	return true;
++}
++
++bool emit_radv_alu_pack_2xf16_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 3)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_alu_ext)
++		impl.radv_alu_ext = builder.import("RADV.alu");
++
++	auto *op = impl.allocate(spv::OpExtInst, instruction);
++	op->add_id(impl.radv_alu_ext);
++	op->add_literal(9);
++	op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++	op->add_id(impl.get_id_for_value(instruction->getOperand(2)));
++	impl.add(op);
++	return true;
++}
++
++bool emit_radv_alu_f32_to_f16_lo_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 2)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_alu_ext)
++		impl.radv_alu_ext = builder.import("RADV.alu");
++
++	auto *op = impl.allocate(spv::OpExtInst, instruction);
++	op->add_id(impl.radv_alu_ext);
++	op->add_literal(10);
++	op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++	impl.add(op);
++	return true;
++}
++
++bool emit_radv_alu_binary_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, uint32_t ext_op)
++{
++	if (instruction->getNumOperands() < 3)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_alu_ext)
++		impl.radv_alu_ext = builder.import("RADV.alu");
++
++	auto *op = impl.allocate(spv::OpExtInst, instruction);
++	op->add_id(impl.radv_alu_ext);
++	op->add_literal(ext_op);
++	op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++	op->add_id(impl.get_id_for_value(instruction->getOperand(2)));
++	impl.add(op);
++	return true;
++}
++
++bool emit_radv_alu_ternary_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, uint32_t ext_op)
++{
++	if (instruction->getNumOperands() < 4)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_alu_ext)
++		impl.radv_alu_ext = builder.import("RADV.alu");
++
++	auto *op = impl.allocate(spv::OpExtInst, instruction);
++	op->add_id(impl.radv_alu_ext);
++	op->add_literal(ext_op);
++	op->add_id(impl.get_id_for_value(instruction->getOperand(1)));
++	op->add_id(impl.get_id_for_value(instruction->getOperand(2)));
++	op->add_id(impl.get_id_for_value(instruction->getOperand(3)));
++	impl.add(op);
++	return true;
++}
+ } // namespace dxil_spv
+diff --git a/opcodes/dxil/dxil_arithmetic.hpp b/opcodes/dxil/dxil_arithmetic.hpp
+index 5a98775..4c709cc 100644
+--- a/opcodes/dxil/dxil_arithmetic.hpp
++++ b/opcodes/dxil/dxil_arithmetic.hpp
+@@ -146,4 +146,23 @@ static inline bool emit_legacy_double_conv_dispatch(Converter::Impl &impl, const
+ 	return emit_legacy_double_conv_instruction(opcode, impl, instruction);
+ }
+ 
++static constexpr uint32_t RadvAluFmaF16Opcode = 0x56414C03;
++static constexpr uint32_t RadvAluF2I32SatOpcode = 0x56414C07;
++static constexpr uint32_t RadvAluF2U32SatOpcode = 0x56414C08;
++static constexpr uint32_t RadvAluPack2xF16Opcode = 0x56414C09;
++static constexpr uint32_t RadvAluF32ToF16LoOpcode = 0x56414C0A;
++static constexpr uint32_t RadvAluPack2xF16RtzOpcode = 0x56414C0B;
++static constexpr uint32_t RadvAluUMul24Opcode = 0x56414C0C;
++static constexpr uint32_t RadvAluIMul24Opcode = 0x56414C0D;
++static constexpr uint32_t RadvAluBytePermOpcode = 0x56414C0E;
++static constexpr uint32_t RadvAluAlignBitOpcode = 0x56414C0F;
++static constexpr uint32_t RadvAluAlignByteOpcode = 0x56414C10;
++
++bool emit_radv_alu_fma_f16_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++bool emit_radv_alu_f2i_sat_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, bool is_signed);
++bool emit_radv_alu_pack_2xf16_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++bool emit_radv_alu_f32_to_f16_lo_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++bool emit_radv_alu_binary_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, uint32_t ext_op);
++bool emit_radv_alu_ternary_instruction(Converter::Impl &impl, const llvm::CallInst *instruction, uint32_t ext_op);
++
+ } // namespace dxil_spv
 diff --git a/opcodes/dxil/dxil_ray_tracing.cpp b/opcodes/dxil/dxil_ray_tracing.cpp
 index bdb2a05..77c0dec 100644
 --- a/opcodes/dxil/dxil_ray_tracing.cpp
@@ -89,17 +409,278 @@ index 5e21376..a8b8f09 100644
  bool emit_trace_ray_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
  bool emit_dispatch_rays_index_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
  bool emit_dispatch_rays_dimensions_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
+diff --git a/opcodes/dxil/dxil_sampling.cpp b/opcodes/dxil/dxil_sampling.cpp
+index 53c9e33..0232216 100644
+--- a/opcodes/dxil/dxil_sampling.cpp
++++ b/opcodes/dxil/dxil_sampling.cpp
+@@ -2807,4 +2807,181 @@ bool emit_write_sampler_feedback_instruction(DXIL::Op opcode, Converter::Impl &i
+ 
+ 	return true;
+ }
++
++bool emit_radv_tex_gather_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 9)
++		return false;
++
++	if (!impl.composite_is_accessed(instruction))
++		return true;
++
++	uint32_t op_flags = 0;
++	uint32_t comp = 0;
++	if (!get_constant_operand(instruction, 3, &op_flags))
++		return false;
++	if (!get_constant_operand(instruction, 7, &comp) || comp > 3)
++		return false;
++
++	uint32_t base_op = op_flags & 0xfu;
++	bool cube_raw = (op_flags & 0x10u) != 0;
++	if (base_op < 1 || base_op > 3)
++		return false;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_tex_gather_ext)
++		impl.radv_tex_gather_ext = builder.import("RADV.tex_gather");
++
++	spv::Id image_id = impl.get_id_for_value(instruction->getOperand(1));
++	spv::Id sampler_id = impl.get_id_for_value(instruction->getOperand(2));
++	spv::Id combined_image_sampler_id = impl.build_sampled_image(image_id, sampler_id, false);
++	const auto &meta = impl.handle_to_resource_meta[image_id];
++
++	uint32_t num_coords_full = 0, num_coords = 0;
++	if (!get_image_dimensions(impl, image_id, &num_coords_full, &num_coords))
++		return false;
++
++	if (base_op == 2 || base_op == 3)
++		emit_expect_assume_quad_uniform(impl);
++
++	unsigned coord_count = cube_raw ? 3u : num_coords_full;
++	if (coord_count == 0 || coord_count > 3)
++		return false;
++
++	spv::Id coords[3] = {};
++	for (unsigned i = 0; i < coord_count; i++)
++		coords[i] = impl.get_id_for_value(instruction->getOperand(4 + i));
++	spv::Id coord_id = impl.build_vector(builder.makeFloatType(32), coords, coord_count);
++
++	auto effective_component_type = Converter::Impl::get_effective_typed_resource_type(meta.component_type);
++	spv::Id texel_type = impl.get_type_id(effective_component_type, 1, 4);
++
++	Operation *op = impl.allocate(spv::OpExtInst, instruction, texel_type);
++	op->add_id(impl.radv_tex_gather_ext);
++	op->add_literal(op_flags);
++	op->add_id(combined_image_sampler_id);
++	op->add_id(coord_id);
++	op->add_id(builder.makeUintConstant(comp));
++	if (base_op != 3)
++		op->add_id(impl.get_id_for_value(instruction->getOperand(8)));
++	impl.add(op);
++
++	auto *target_type = get_composite_element_type(instruction->getType());
++	impl.fixup_load_type_typed(meta.component_type, 4, instruction, target_type);
++	return true;
++}
++
++bool emit_radv_cube_raw_instruction(Converter::Impl &impl, const llvm::CallInst *instruction)
++{
++	if (instruction->getNumOperands() < 12)
++		return false;
++
++	uint32_t op_flags = 0;
++	if (!get_constant_operand(instruction, 3, &op_flags))
++		return false;
++
++	uint32_t base_op = op_flags & 0xfu;
++	bool has_min_lod = (op_flags & 0x10u) != 0;
++	if (base_op < 1 || base_op > 6)
++		return false;
++
++	bool comparison_sampling = (base_op == 5 || base_op == 6);
++	if (!comparison_sampling && !impl.composite_is_accessed(instruction))
++		return true;
++
++	auto &builder = impl.builder();
++	if (!impl.radv_cube_raw_ext)
++		impl.radv_cube_raw_ext = builder.import("RADV.cube_raw");
++
++	spv::Id image_id = impl.get_id_for_value(instruction->getOperand(1));
++	spv::Id sampler_id = impl.get_id_for_value(instruction->getOperand(2));
++	spv::Id combined_image_sampler_id = impl.build_sampled_image(image_id, sampler_id, comparison_sampling);
++	const auto &meta = impl.handle_to_resource_meta[image_id];
++
++	if (base_op == 1 || base_op == 2 || base_op == 5)
++		emit_expect_assume_quad_uniform(impl);
++
++	if (has_min_lod)
++		builder.addCapability(spv::CapabilityMinLod);
++
++	spv::Id f32_type = builder.makeFloatType(32);
++	spv::Id coords[3] = {
++		impl.get_id_for_value(instruction->getOperand(4)),
++		impl.get_id_for_value(instruction->getOperand(5)),
++		impl.get_id_for_value(instruction->getOperand(6)),
++	};
++	spv::Id coord_id = impl.build_vector(f32_type, coords, 3);
++
++	auto effective_component_type = Converter::Impl::get_effective_typed_resource_type(meta.component_type);
++	spv::Id texel_type = impl.get_type_id(effective_component_type, 1, comparison_sampling ? 1 : 4);
++
++	Operation *op = impl.allocate(spv::OpExtInst, instruction, texel_type);
++	op->add_id(impl.radv_cube_raw_ext);
++	op->add_literal(op_flags);
++	op->add_id(combined_image_sampler_id);
++	op->add_id(coord_id);
++
++	switch (base_op)
++	{
++	case 1: /* Sample */
++		if (has_min_lod)
++			op->add_id(impl.get_id_for_value(instruction->getOperand(7)));
++		break;
++	case 2: /* SampleBias */
++		op->add_id(impl.get_id_for_value(instruction->getOperand(7)));
++		if (has_min_lod)
++			op->add_id(impl.get_id_for_value(instruction->getOperand(8)));
++		break;
++	case 3: /* SampleLevel */
++		op->add_id(impl.get_id_for_value(instruction->getOperand(7)));
++		break;
++	case 4: /* SampleGrad */
++	{
++		spv::Id ddx[2] = {
++			impl.get_id_for_value(instruction->getOperand(7)),
++			impl.get_id_for_value(instruction->getOperand(8)),
++		};
++		spv::Id ddy[2] = {
++			impl.get_id_for_value(instruction->getOperand(9)),
++			impl.get_id_for_value(instruction->getOperand(10)),
++		};
++		op->add_id(impl.build_vector(f32_type, ddx, 2));
++		op->add_id(impl.build_vector(f32_type, ddy, 2));
++		if (has_min_lod)
++			op->add_id(impl.get_id_for_value(instruction->getOperand(11)));
++		break;
++	}
++	case 5: /* SampleCmp */
++		op->add_id(impl.get_id_for_value(instruction->getOperand(7)));
++		if (has_min_lod)
++			op->add_id(impl.get_id_for_value(instruction->getOperand(8)));
++		break;
++	case 6: /* SampleCmpLevelZero */
++		op->add_id(impl.get_id_for_value(instruction->getOperand(7)));
++		break;
++	default:
++		return false;
++	}
++
++	impl.add(op);
++
++	auto *target_type = get_composite_element_type(instruction->getType());
++	if (comparison_sampling)
++	{
++		spv::Id loaded_id = op->id;
++		auto tmp = meta.component_type;
++		impl.fixup_load_type_typed(tmp, 1, loaded_id, target_type);
++		Operation *splat_op =
++			impl.allocate(spv::OpCompositeConstruct, builder.makeVectorType(impl.get_type_id(target_type), 4));
++		splat_op->add_ids({ loaded_id, loaded_id, loaded_id, loaded_id });
++		impl.add(splat_op);
++		impl.rewrite_value(instruction, splat_op->id);
++	}
++	else
++	{
++		impl.fixup_load_type_typed(meta.component_type, 4, instruction, target_type);
++	}
++
++	return true;
++}
+ } // namespace dxil_spv
+diff --git a/opcodes/dxil/dxil_sampling.hpp b/opcodes/dxil/dxil_sampling.hpp
+index 6a3cf51..36138e4 100644
+--- a/opcodes/dxil/dxil_sampling.hpp
++++ b/opcodes/dxil/dxil_sampling.hpp
+@@ -92,4 +92,10 @@ static inline bool emit_get_sample_position_dispatch(Converter::Impl &impl, cons
+ {
+ 	return emit_get_sample_position(impl, instruction, image);
+ }
++
++static constexpr uint32_t RadvTexGatherOpcode = 0x56544701;
++static constexpr uint32_t RadvCubeRawOpcode = 0x56434201;
++
++bool emit_radv_tex_gather_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
++bool emit_radv_cube_raw_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
+ } // namespace dxil_spv
 diff --git a/opcodes/opcodes_dxil_builtins.cpp b/opcodes/opcodes_dxil_builtins.cpp
-index 94f5d3f..7b22c4a 100644
+index 94f5d3f..7102d8f 100644
 --- a/opcodes/opcodes_dxil_builtins.cpp
 +++ b/opcodes/opcodes_dxil_builtins.cpp
-@@ -466,6 +466,9 @@ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
+@@ -466,6 +466,35 @@ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
  	if (!get_constant_operand(instruction, 0, &opcode))
  		return false;
  
 +	if (opcode == RadvBvh64IntersectRayOpcode)
 +		return emit_radv_bvh64_intersect_ray_instruction(impl, instruction);
++	if (opcode == RadvAluFmaF16Opcode)
++		return emit_radv_alu_fma_f16_instruction(impl, instruction);
++	if (opcode == RadvAluF2I32SatOpcode)
++		return emit_radv_alu_f2i_sat_instruction(impl, instruction, true);
++	if (opcode == RadvAluF2U32SatOpcode)
++		return emit_radv_alu_f2i_sat_instruction(impl, instruction, false);
++	if (opcode == RadvAluPack2xF16Opcode)
++		return emit_radv_alu_pack_2xf16_instruction(impl, instruction);
++	if (opcode == RadvAluF32ToF16LoOpcode)
++		return emit_radv_alu_f32_to_f16_lo_instruction(impl, instruction);
++	if (opcode == RadvAluPack2xF16RtzOpcode)
++		return emit_radv_alu_binary_instruction(impl, instruction, 11);
++	if (opcode == RadvAluUMul24Opcode)
++		return emit_radv_alu_binary_instruction(impl, instruction, 12);
++	if (opcode == RadvAluIMul24Opcode)
++		return emit_radv_alu_binary_instruction(impl, instruction, 13);
++	if (opcode == RadvAluBytePermOpcode)
++		return emit_radv_alu_ternary_instruction(impl, instruction, 14);
++	if (opcode == RadvAluAlignBitOpcode)
++		return emit_radv_alu_ternary_instruction(impl, instruction, 15);
++	if (opcode == RadvAluAlignByteOpcode)
++		return emit_radv_alu_ternary_instruction(impl, instruction, 16);
++	if (opcode == RadvTexGatherOpcode)
++		return emit_radv_tex_gather_instruction(impl, instruction);
++	if (opcode == RadvCubeRawOpcode)
++		return emit_radv_cube_raw_instruction(impl, instruction);
 +
  	if (opcode >= unsigned(DXIL::Op::Count))
  	{
  		LOGE("DXIL opcode %u is out of range.\n", opcode);
+@@ -1176,6 +1205,33 @@ bool analyze_dxil_instruction_primary_pass(Converter::Impl &impl, const llvm::Ca
+ 		}
+ 	}
+ 
++	if (opcode == RadvTexGatherOpcode || opcode == RadvCubeRawOpcode)
++	{
++		uint32_t op_flags = 0;
++		if (get_constant_operand(instruction, 3, &op_flags))
++		{
++			uint32_t base_op = op_flags & 0xfu;
++			bool implicit_derivs = (opcode == RadvTexGatherOpcode) ? (base_op == 2 || base_op == 3)
++			                                                       : (base_op == 1 || base_op == 2 || base_op == 5);
++			if (implicit_derivs)
++			{
++				if (impl.execution_model == spv::ExecutionModelGLCompute ||
++				    impl.execution_model == spv::ExecutionModelTaskEXT ||
++				    impl.execution_model == spv::ExecutionModelMeshEXT)
++				{
++					impl.shader_analysis.require_compute_shader_derivatives = true;
++				}
++				else if (impl.options.instruction_instrumentation.enabled &&
++				         impl.options.instruction_instrumentation.type == InstructionInstrumentationType::ExpectAssume &&
++				         impl.execution_model == spv::ExecutionModelFragment)
++				{
++					impl.shader_analysis.need_maximal_reconvergence_helper_call = true;
++				}
++			}
++		}
++		return true;
++	}
++
+ 	auto op = static_cast<DXIL::Op>(opcode);
+ 
+ 	switch (op)

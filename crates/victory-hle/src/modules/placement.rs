@@ -210,33 +210,41 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+fn process_mask() -> Option<u64> {
+    static ALLOWED: OnceLock<Option<u64>> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let process =
+            host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        (get(process, &mut allowed, &mut system) != 0 && allowed != 0).then_some(allowed as u64)
+    })
+}
+
 fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
+    let Some(allowed) = process_mask() else {
         tracing::warn!(
             "thread placement: the host would not say the process's processors; nothing is bound"
         );
         return None;
-    }
+    };
     let Some(better) = better() else {
         tracing::info!(
             "thread placement: the host does not describe its cores in one group; nothing is bound"
         );
         return None;
     };
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
+    let wanted = better & allowed;
+    if wanted == 0 || wanted == allowed {
         tracing::info!(
-            processors = listed(allowed as u64),
+            processors = listed(allowed),
             "thread placement: the host's cores are all alike to the process; title affinity masks pass through"
         );
         return None;
     }
     tracing::info!(
         bound = listed(wanted),
-        free = listed(allowed as u64),
+        free = listed(allowed),
         "thread placement: title threads are bound to the host's better cores as each starts; \
          background workers run on all of the process's processors"
     );
@@ -368,10 +376,27 @@ fn listed(mask: u64) -> String {
     out.join(", ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placed {
     Host(u64),
     Dropped,
     AsItIs,
+}
+
+/// Decides `SetThreadGroupAffinity` handling in `Mode::Fast` on uniform hosts
+/// (`bound_to().is_none()`): passes valid group-0 masks through so console
+/// cache affinity stays intact, but drops masks that request logical CPUs
+/// outside the process's allowed mask (e.g. raised recording-thread masks
+/// `0x3F00` on 12-CPU hosts where bits 12..13 do not exist).
+fn fast_uniform_placement(mask: u64, group: u16, allowed: Option<u64>) -> Placed {
+    if group == 0
+        && mask != 0
+        && allowed.is_some_and(|allowed| mask & !allowed != 0)
+    {
+        Placed::Dropped
+    } else {
+        Placed::AsItIs
+    }
 }
 
 fn placed(mask: u64) -> Placed {
@@ -427,7 +452,7 @@ pub extern "system" fn SetThreadGroupAffinity(
             if bound_to().is_some() {
                 Placed::Dropped
             } else {
-                Placed::AsItIs
+                fast_uniform_placement(asked.mask as u64, asked.group, process_mask())
             }
         }
     };
@@ -480,5 +505,39 @@ mod tests {
         assert_eq!(listed(0b1_1111 << 8), "8-12");
         assert_eq!(listed(0b10_0000_1111_1111), "0-7, 13");
         assert_eq!(listed(1), "0");
+    }
+
+    #[test]
+    fn fast_uniform_drops_masks_outside_process_affinity() {
+        // 12-CPU uniform host (CPUs 0..11 = 0x0FFF): 5 threads (0x1F00 = 8..12)
+        // and 6 threads (0x3F00 = 8..13) both exceed CPU 11 and must be dropped.
+        assert_eq!(
+            fast_uniform_placement(0x1F00, 0, Some(0x0FFF)),
+            Placed::Dropped
+        );
+        assert_eq!(
+            fast_uniform_placement(0x3F00, 0, Some(0x0FFF)),
+            Placed::Dropped
+        );
+        // 16-CPU uniform host (CPUs 0..15 = 0xFFFF): 5..8 threads (up to 0xFF00)
+        // all fit cleanly and pass through.
+        assert_eq!(
+            fast_uniform_placement(0x1F00, 0, Some(0xFFFF)),
+            Placed::AsItIs
+        );
+        assert_eq!(
+            fast_uniform_placement(0x3F00, 0, Some(0xFFFF)),
+            Placed::AsItIs
+        );
+        assert_eq!(
+            fast_uniform_placement(0xFF00, 0, Some(0xFFFF)),
+            Placed::AsItIs
+        );
+        // Masks on non-zero groups or unknown process masks stay untouched.
+        assert_eq!(
+            fast_uniform_placement(0xFF00, 1, Some(0x0FFF)),
+            Placed::AsItIs
+        );
+        assert_eq!(fast_uniform_placement(0xFF00, 0, None), Placed::AsItIs);
     }
 }

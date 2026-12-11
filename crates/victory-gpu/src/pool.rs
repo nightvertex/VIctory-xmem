@@ -131,12 +131,27 @@ fn prewarm_staging_blocks() -> usize {
 
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// Last observed local VRAM budget and usage from [`room`] (bytes; `0` before first tick).
+static CARD_BUDGET: AtomicU64 = AtomicU64::new(0);
+static CARD_USED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the last observed `(local_budget, local_used)` in bytes (`(0, 0)` before first update).
+pub(crate) fn card_budget_used() -> (u64, u64) {
+    (
+        CARD_BUDGET.load(Ordering::Relaxed),
+        CARD_USED.load(Ordering::Relaxed),
+    )
+}
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// `SPARE_WITH_ROOM.max(prewarm_blocks(budget))` below 86 %, else [`SPARE`].
 /// Always reclaims idle empty blocks once a second, retiring GPU heaps
 /// asynchronously via `host::retire`.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    if let Some([budget, used, ..]) = memory {
+        CARD_BUDGET.store(budget, Ordering::Relaxed);
+        CARD_USED.store(used, Ordering::Relaxed);
+    }
     let limit = spares(memory);
     SPARES.store(limit, Ordering::Relaxed);
     if let Some([budget, ..]) = memory

@@ -17,6 +17,8 @@ pub struct Config {
     pub game_dir: Option<PathBuf>,
     /// Folder containing the PC FidelityFX upscaler for the optional FSR profile.
     pub fidelityfx_dir: Option<PathBuf>,
+    /// Folder containing Intel XeSS (`libxess.dll`) for the optional XeSS profile.
+    pub xess_dir: Option<PathBuf>,
     /// Root for all derived data. Always outside the repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep (persistent local storage). Never
@@ -40,6 +42,7 @@ struct FileConfig {
 struct FilePaths {
     game_dir: Option<PathBuf>,
     fidelityfx_dir: Option<PathBuf>,
+    xess_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     #[serde(default)]
@@ -97,6 +100,7 @@ impl Config {
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.game_dir),
             fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
+            xess_dir: env_path("VICTORY_XESS_DIR").or(file.xess_dir),
             cache_dir,
             data_dir,
             test_titles,
@@ -156,6 +160,24 @@ mod tests {
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
+    }
+
+    #[test]
+    fn xess_dir_resolves_from_env_and_file() {
+        let file = FilePaths {
+            xess_dir: Some("xess-from-file".into()),
+            ..Default::default()
+        };
+        let cfg = Config::resolve(file, None, |_| None).unwrap();
+        assert_eq!(cfg.xess_dir, Some(PathBuf::from("xess-from-file")));
+
+        let file = FilePaths {
+            xess_dir: Some("xess-from-file".into()),
+            ..Default::default()
+        };
+        let env = |k: &str| (k == "VICTORY_XESS_DIR").then(|| OsString::from("xess-from-env"));
+        let cfg = Config::resolve(file, None, env).unwrap();
+        assert_eq!(cfg.xess_dir, Some(PathBuf::from("xess-from-env")));
     }
 
     #[test]

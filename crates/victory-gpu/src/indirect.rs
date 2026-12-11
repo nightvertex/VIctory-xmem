@@ -27,9 +27,9 @@
 //! run empty, saturating without 32-bit wraparound so a list of thousands of
 //! garbage records cannot run for seconds either.
 //!
-//! shortcut: the bounds (below 2^23 vertices an instance, 2^26 vertex instances, 65,535
-//! groups per dimension, in x 2^20 ([`widest`]), and 2^20 per dispatch, one-dimensional mesh
-//! dispatches, the budget) cut legitimate work beyond them; raise them if
+//! shortcut: the bounds (2^26 vertex instances per draw, 65,535 groups in y
+//! and z, up to 2^20 in x ([`widest`]), one-dimensional mesh dispatches, and
+//! the 2^27 list budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -79,10 +79,6 @@ RWByteAddressBuffer dst_args : register(u0);
 // records run empty.
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
-// The vertices or indices an instance from which a draw record runs empty.
-static const uint MOST_DRAW = 1u << 23;
-// Groups of one dispatch; more run empty.
-static const uint GROUPS = 1u << 20;
 // Each group charges the budget once: the costs of its records go here, one
 // thread charges their sum, saturating as each record would in lane order, and
 // every thread then reads whether its own record fitted. A compare and swap per
@@ -123,16 +119,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         empty_dispatches = 0;
     }
     if (active && kind <= 1) {
-        // Draws: vertex or index count, then instances.
+        // Draws: vertex or index count, then instances. Total draw work stays
+        // bounded by 2^26 (`DRAW_WORK`); PengVIn #1976 removed the old 2^23
+        // single-instance vertex refusal.
         uint2 want = src_args.Load2(src_at);
         if (ahead && (want.x > (1u << 24) || want.y > (1u << 24))) {
-            want = uint2(0, 0);
-        }
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (victory-fork f85101b6, its window checker
-        // found 90 of 2^24 vertices in one list).
-        if (want.x >= MOST_DRAW) {
             want = uint2(0, 0);
         }
         uint count = want.x;
@@ -142,13 +133,23 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && kind == 2) {
         uint3 g = src_args.Load3(src_at);
         empty = (g.x == 0 || g.y == 0 || g.z == 0) ? 1u : 0u;
-        // Up to WIDEST groups in x run as asked (`widest`).
-        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-        // x * y fits 32 bits where it is looked at; the whole count may not.
-        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+        // Up to WIDEST groups in x run as asked (`widest`); y and z must stay
+        // within D3D12's 65,535 per-axis limit (PengVIn #1976 removed the old
+        // 2^20 total-group refusal).
+        if (g.y > 65535u || g.z > 65535u) {
             g = uint3(0, 0, 0);
+        } else {
+            g.x = min(g.x, g.x <= WIDEST ? WIDEST : 65535u);
         }
-        cost = g.x * g.y * g.z * 64u;
+        uint max_groups = BUDGET / 64u;
+        if (g.x == 0 || g.y == 0 || g.z == 0) {
+            cost = 0u;
+        } else if (g.x > max_groups / g.y || (g.x * g.y) > max_groups / g.z) {
+            // Exceeds what fits the list's budget (avoids 32-bit overflow in x*y*z*64).
+            cost = BUDGET + 1u;
+        } else {
+            cost = g.x * g.y * g.z * 64u;
+        }
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -843,7 +844,15 @@ pub(crate) fn open_batch(
         signature.as_ref().map(|s| (s, &upload, offset)),
         renew,
     );
-    list.ran_buf_only(crate::waits::COMPUTE);
+    if list.list.precise().is_some() {
+        // `batch::record_sized` just ended with `waits::CLAMPED` (`CS_PARTIAL_FLUSH`),
+        // draining compute execution, and wrote only private scratch/budget buffers
+        // never read by title shaders. Do not poison `list.dirty` with `COMPUTE`
+        // for subsequent title barriers.
+        list.waited_exec_for(crate::waits::COMPUTE, crate::waits::SHADERS);
+    } else {
+        list.ran_buf_only(crate::waits::COMPUTE);
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     let table = unsafe { batch::Table::new(at, base, &ids[..shape.sources], shape) };
@@ -4509,9 +4518,9 @@ void main() {
             }
         }
         let scan = batch::Shape::ALL[3];
-        let right = "sums[gi] > BUDGET - start";
+        let right = "pref > BUDGET - start";
         assert!(batch::source(scan).contains(right));
-        let wrong = batch::source(scan).replace(right, "sums[gi] > BUDGET + 64 - start");
+        let wrong = batch::source(scan).replace(right, "pref > BUDGET + 64 - start");
         assert!(batch::checked_as(&warp.device, scan, &wrong).is_err());
     }
 
@@ -4775,6 +4784,93 @@ void main() {
                 format!("a batch every {run}")
             };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
+        }
+    }
+
+    /// PengVIn #1976 (D48): indirect dispatches with > 2^20 total groups (within
+    /// 65,535 per axis and list budget) and indirect draws with >= 2^23 vertices
+    /// (bounded by `DRAW_WORK = 2^26`) pass through cleanly, while invalid
+    /// per-axis y/z > 65,535 dispatches are zeroed without charging the budget.
+    #[test]
+    fn warp_allows_large_draws_and_multi_axis_dispatches_within_budget() {
+        let Some(mut warp) = WarpHarness::new().or_else(|| WarpHarness::on(false)) else {
+            return;
+        };
+        let passes = batch_passes(&warp.device, mesh_one_dimensional());
+        let cases: &[(u32, [u32; 5], &[u32], u32)] = &[
+            // 65,535 * 20 * 1 = 1,310,700 groups (> 2^20, <= BUDGET/64 = 2^21).
+            (2, [65_535, 20, 1, 0, 0], &[65_535, 20, 1], 65_535 * 20 * 64),
+            // Draws with >= 2^23 vertices pass through; instances cap to 2^26 / count.
+            (0, [1 << 23, 1, 7, 9, 0], &[1 << 23, 1, 7, 9], 1 << 23),
+            (1, [1 << 24, 10, 3, 4, 5], &[1 << 24, 4, 3, 4, 5], 1 << 26),
+            // Invalid per-axis y or z > 65,535 zero cleanly without spending budget.
+            (2, [10, 65_536, 1, 0, 0], &[0, 0, 0], 0),
+            (2, [10, 1, 65_536, 0, 0], &[0, 0, 0], 0),
+        ];
+        let (src, src_ptr, _) = warp.shared_buffer(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(256);
+        let dst = warp.default_uav(256);
+        for &(kind, input, expected, expected_cost) in cases {
+            // Check single-execution clamp (`SOURCE`).
+            let words = batch::words(kind).unwrap();
+            let stride = words * 4;
+            // SAFETY: mapped buffers of 256 bytes; nothing in flight.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                for (w, &val) in input.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(w).write_volatile(val);
+                }
+            }
+            assert!(record_clamp_as(
+                &warp.clamp,
+                &warp.list,
+                (&dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src, 0),
+                None,
+                (kind, stride, 1),
+                false,
+            ));
+            // SAFETY: open list; clamp left `dst` in `INDIRECT_ARGUMENT`.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(
+                    &dst,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                warp.list
+                    .CopyBufferRegion(&back, 0, &dst, 0, u64::from(stride));
+                warp.list.ResourceBarrier(&[transition(
+                    &dst,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            warp.submit_and_wait();
+            let single_out: Vec<u32> = (0..words as usize)
+                // SAFETY: GPU work completed; `back_ptr` holds `stride` bytes.
+                .map(|w| unsafe { back_ptr.cast::<u32>().add(w).read_volatile() })
+                .collect();
+            // SAFETY: GPU work completed; `budget_ptr` holds 7 words.
+            let single_budget = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            assert_eq!(
+                single_out.as_slice(),
+                expected,
+                "single clamp: input {input:?}"
+            );
+            assert_eq!(
+                single_budget, expected_cost,
+                "single clamp budget: input {input:?}"
+            );
+
+            // Check every batched shape (`RECORD`).
+            let jobs: [Job; 1] = [(kind, input, 1)];
+            for pass in &passes {
+                let (out, budget) = batch_run(&mut warp, pass, &jobs, 0);
+                assert_eq!(out[0].as_slice(), expected, "{}: input {input:?}", pass.0);
+                assert_eq!(budget[0], expected_cost, "{}: budget for {input:?}", pass.0);
+            }
         }
     }
 }

@@ -1413,6 +1413,35 @@ fn a_skip_whose_parked_scalar_an_inner_branch_changes_is_kept() {
 }
 
 #[test]
+fn dpp_row_mask_addresses_both_halves_of_a_console_wave() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut body = vec![
+        vop1(0x01, 6, k(0)), // v_mov_b32 v6, 0
+        vop1(0x01, 7, k(1)), // v_mov_b32 v7, 1
+        vop1(0x01, 6, 0xfa),
+        0xcf00_e407, // v_mov_b32_dpp v6, v7, quad_perm:[0,1,2,3], row_mask:0xc
+    ];
+    body.extend(stores([6, 0, 0, 0]));
+    let native = native(&body);
+    let program = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let (wave, shader) = lowered_with_wave(&native, &program, &HashSet::new());
+    assert_eq!(wave, Some(32));
+    if let Ok(mut validator) =
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+    {
+        validator.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    let Some(actual) = run_lanes(&shader, [0; 4], 256) else {
+        return;
+    };
+    let expected: Vec<u32> = (0..64).flat_map(|lane| [u32::from(lane >= 32), lane, lane, lane]).collect();
+    same_as_console(&actual, &expected);
+    eprintln!("Verified DPP row mask across all 64 console lanes on hardware");
+}
+
+#[test]
 fn writelane_ignores_exec_and_masks_lane_index() {
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()

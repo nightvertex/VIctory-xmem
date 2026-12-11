@@ -5854,9 +5854,6 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 
 
 
-
-
-
 ## Size null descriptor staging to the fill
 
 The host now allocates at most the number of descriptors being filled, with
@@ -5955,3 +5952,683 @@ initialization.
     - Reused the exact same `99,897 / 99,897` HWRT pipeline cache (`b4563215859f0126`, `0` to make); logged `ray tracing is disabled (VICTORY_BVH_BUILDER=0); hardware ray tracing stays idle`; **`0` `XboxBvhBuilder` taps, `0` BLAS builds, `BVH 0.0G`**, full `Tex 8.1G` non-RT pool budget, **`0` errors**.
     - BuildWatch `bench_stats.txt` (90 s, `4,445` frames): **`49.4 fps` avg** (`50.8` 5 s mean; vs `49.0` / `49.3` prior 2-min `nort`), **`33.7` 1% low** (`p99 = 29.7 ms`), `20.1` 0.1% low, `40.1` lowest 1 s, `19.8 ms` median, `75.3 ms` max, **`0` `>100 ms`**, peak VRAM `15.1 GB`, `picked_textures` `longest_print_parts_ms=7.37 ms` (`0.0` wait/settle/move), `written_to_shown=11.41 ms` (`0/22` > 50 ms), `new_texture=26.00 ms` (`0/22`), `sharper_level=26.02 ms` (`0/22`), spotless screenshot.
     - **What the expectation got wrong:** Nothing regressed; both runs matched or slightly beat expectations (`rt` 1% low `24.3 → 24.8`, VRAM `15.1 → 14.9 GB`, `written_to_shown` `14.92 → 13.01 ms`; `nort` `49.4` avg / `33.7` 1% low matching/beating prior 2-min `nort` records on the unified HWRT cache).
+
+## Optional command-list worker limit
+
+The automatic count uses up to ten available logical CPUs. The game reads the
+override when it starts the list workers. Both settings menus let players
+select an explicit count or restore Auto. Pipeline preparation has its own setting.
+
+On the Ryzen 7 3700X and RX 7800 XT, the same `bc2d3ff5` test build ran the
+120-second Series X porch replay with Fedora Wine, 1080p FSR 3.1.6 Quality,
+RT and frame generation off. With the pipeline cache populated and ten
+pipeline workers in both runs, ten versus four list workers gave 25.72
+versus 25.93 world FPS and 18.0 versus 18.0 FPS 1% lows. Summed runnable
+delay across the list workers went from 52.1 to 13.1 ms per world frame
+over seconds 25–110. The matched draw band scored 27.69 versus 27.72 FPS.
+Both kernel logs were clear. The earlier, partly warmed comparison had
+different first-use pipeline miss counts. Auto is the suggested starting point.
+
+The same system repeated the full 120-second replay on a build based on
+e18a55b5, with identical settings within and across each pair apart from
+the worker count. All sampled world pipeline queues were empty and all
+kernel GPU logs were clear.
+
+| Order | Actual FPS | 1% low FPS | Summed list runnable ms/frame |
+| --- | ---: | ---: | ---: |
+| 10 then 4 | 27.56 → 27.88 | 19.1 → 19.0 | 45.83 → 11.32 |
+| 4 then 10 | 27.48 → 26.46 | 17.8 → 17.4 | 12.21 → 46.52 |
+
+Four workers reduced runnable delay in both orders. The FPS difference
+varied with draw counts and graphics clock speeds. The best replay
+reached 31.0 FPS in its fastest ten seconds and 19.0 FPS in its slowest
+ten seconds. [Run results](https://github.com/lobomfz/VIctory-xmem/pull/739#issuecomment-7540192604)
+
+
+## 2026-12-10 — Unstable Perf PR Triage & HWRT +5 FPS Optimization Stack (`perf/unstable-hwrt-stack`)
+
+Branch `perf/unstable-hwrt-stack` off `unstable` (`efdee3ad`), measured on RX 7900 XT 20 GB (2560×1440, BuildWatch 1440p FSR 4 Quality Series X `downtown` 6-min HWRT benchmark, 330 s scored after 30 s warm-up skip, `BENCH_NO_RESTART=1`, `./tools/sample.sh` armed, `VICTORY_PAGES=0`).
+
+### Phase 1: Recent Performance PR Evaluation (`efdee3ad` → `f02f3524`)
+
+Every open performance-related PR from 2026-12-07..10 was evaluated sequentially on top of `efdee3ad` (`41.4 fps` raw, `24.18 ms @ 6.5k` / `41.35 fps` draw-normalized, OLS `24.12 ms`, `25.5` 1% low, `39.2 ms` p99, `40` `>50 ms` / `1` `>100 ms`), with regressions reverted and commented on their PRs:
+
+- **Kept (`f02f3524`):**
+  - `#933` (`f618e7ce`, select descriptor scan paths before visiting records): `41.6 fps` / `24.40 ms @ 6.5k`, clean CPU cleanup, zero GPU regression.
+  - `#838` (`61ee9277`, skip redundant depth twin copies before full clears): `43.4 fps` raw / **`23.97 ms @ 6.5k` (`41.72 fps`)**, OLS `24.05 ms`.
+  - `#809` (`3a82452b`, batch adjacent fallback query resolves): **`43.8 fps` raw (`14,440` frames)** / **`24.04 ms @ 6.5k` (`41.60 fps`)**, OLS `24.10 ms`, `25.8` 1% low, `0` `>100 ms`.
+  - `#739` (`f02f3524`, `VICTORY_LIST_JOBS` command-list translation worker tuning): `41.7 fps` (`6,690` dr) / `24.20 ms @ 6.5k` (`41.33 fps`), **`26.5` 1% low**, **`37.7 ms` p99**, `23` `>50 ms` / `0` `>100 ms`.
+- **Reverted & commented on PR:** `#941` (`24.66 ms`), `#940` VRS native (`24.32 ms`) and opaque 1×2 (`24.05 ms`, visual/risk trade-off), `#821` (`24.62 ms`), `#819` (`24.45 ms`), `#813` (`24.82 ms`), `#801` (`24.36 ms`), `#799` (`24.24 ms`), `#741` (`24.50 ms`).
+
+### Phase 2: HWRT +5 FPS Optimization Stack (`f02f3524` → Stage 7)
+
+1. **Stage 1 (`2d98393f` — HWRT runtime defaults & narrow RTAS sync):**
+   - Enabled `VICTORY_HW_RT_LEAN_BUILDER=1` and `VICTORY_HW_RT_WAVE_SIZES=1` by default when HWRT is active; added VRAM-aware `VICTORY_HW_RT_COMPACT=auto` (and `auto` `VICTORY_HW_RT_DEMOTE`) skipping unnecessary BLAS compaction copies on 16–24 GB cards; narrowed RTAS barrier sync scopes.
+   - **6-min BuildWatch HWRT (`20261210-093427-rt-buildwatch`):** **`45.4 fps`** raw (`14,981` frames, `6,686` dr) | **`22.29 ms @ 6.5k` (`44.86 fps`, `-1.91 ms` vs `f02f3524`)** | `28.6` 1% low | `34.9 ms` p99 | `0` HWRT losses.
+2. **Stage 2 (`19ab84e0` — RADV BVH meta barriers, vkd3d query barrier, place PFP sync, wide clamp):**
+   - Treated RADV imageless BVH build meta barriers as buffer-scoped (`radv_cmd_buffer.c`, zero `RADV_BUILD_ID` change); scoped vkd3d `end_query_barrier` to buffer barriers; trimmed `host/place.rs` PFP sync; defaulted `VICTORY_INDIRECT_BATCH_WIDE=1` (1,024-job chunked 256-thread scan eliminating ~22 `BY_FULL` splits/frame).
+   - **6-min BuildWatch HWRT (`20261210-095034-rt-buildwatch`):** **`45.7 fps`** raw (`15,067` frames, `6,862` dr) | **`22.06 ms @ 6.5k` (`45.34 fps`, OLS `21.95 ms`)** | `29.7` 1% low | `33.7 ms` p99 | `16` `>50 ms` / `0` `>100 ms`.
+3. **Stage 3 (`c68756b0` — HWRT RayQuery shader codegen, `FORK_TRANSLATOR_REVISION=16`):**
+   - Shared RayQuery handle, `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`, eager hit-attribute lowering, and Wave32 selection for lifted RT shaders.
+   - **6-min BuildWatch HWRT (`20261210-102515-rt-buildwatch`):** **`45.3 fps`** raw (`14,959` frames, `6,873` dr) | **`21.89 ms @ 6.5k` (`45.69 fps`, OLS `21.84 ms`)** | `30.3` 1% low | `33.0 ms` p99 | `12` `>50 ms` / `0` `>100 ms`.
+4. **Stage 4 (`f9c6cdcb` — GPU-synthesized postbuild sizes, direct remap ring, DGC L0 fix, narrow waits):**
+   - Added `VICTORY_HW_RT_SYNTH_POSTBUILD=1` (CPU `GetRaytracingAccelerationStructurePrebuildInfo` + GPU 8-byte copy eliminating the remaining ~80% of title builder dispatches); fixed-VA 32 MiB `TableRing` + direct `Dispatch` remap (`TLAS 0.42 → 0.21 ms`); batched TLAS builds; moved RADV DGC `INV_SMEM|INV_VMEM` out of `INDIRECT_COMMAND_READ_BIT`; gated `EXECUTE_INDIRECT` WAR waits on `ANY_INDIRECT_COUNT`; replaced 8-barrier Kogge-Stone with 2–3-barrier 16×16 scan.
+   - **6-min BuildWatch HWRT (`20261210-111108` & `20261210-113846`):** **`46.4 / 48.5 fps`** raw (`15,303 / 16,013` frames; `7,025 / 6,344` dr) | **`21.22 / 21.03 ms @ 6.5k` (`47.12 / 47.55 fps`, OLS `21.17 / 21.07 ms`)** | **`32.0 / 31.9` 1% low** | **`31.3 ms` p99** | `10 / 6` `>50 ms` / `0` `>100 ms` | `996 MB` HWRT VRAM | `0` losses (`77.74M` lookups).
+5. **Reverted trials (kept in `docs/tried/` or discarded after measurement):**
+   - **Stage 5 (`docs/tried/hwrt-stage5-indirect-vkd3d-rb-mask.patch`):** Broadened indirect/vkd3d RB-mask experiment regressed to `21.21 ms @ 6.5k` (`20261210-120124`); reverted and saved as patch.
+   - **`peel_guards` v2 & `RADV_PERFTEST=cswave32,pswave32,gewave32`:** Probed offline with `isa_probe.exe`; `peel_v2` regressed across 30 hot compute shaders (`Inst +1.67%`, `VALU +2.58%`, `-1` wave occupancy on 7 shaders), and forced Wave32 regressed PS/VS/low-VGPR CS vs RADV's Wave64 default; both discarded before any benchmark run.
+6. **Stage 6 (`peel_guards` v1 + per-pipeline `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP`, `FORK_TRANSLATOR_REVISION=17`):**
+   - Added `peel_guards` v1 in `crates/victory-shader/src/emit/bitcode/opt.rs` (30 hottest CS/HWRT shaders: Inst `-12.44%`, Size `-13.78%`, VALU `-15.06%`, SALU `-10.42%`, Spilled SGPRs `-11.31%`, `+1` wave occupancy on `cs_0926`/`cs_87df`/`cs_915e`, `0` VGPR regressions across all 51 probed shaders; pipeline cache `4.6 → 4.4 GB`).
+   - Added private `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP` tag in `pipeline/host.rs` and `patches/vkd3d.patch` so Victory's own preclamped lifted shaders skip redundant per-descriptor `s_min_u32` bounds clamps while keeping global heap robustness ON by default (`VICTORY_HEAP_ROBUSTNESS=1`) for third-party DXIL shaders (RDNA 4 FP8 FSR 4, Frame Generation).
+   - **2-min `diag` GPU scope proof (`profile-stage6-scopes.log` vs `profile-stage4-diag.log`, 149 samples):** `game: compute` **`8.302 → 7.921 ms` (`-0.381 ms`)**, `port: named buffer barrier` **`0.813 → 0.716 ms` (`-0.097 ms`)**, `BLAS` **`0.345 → 0.310 ms` (`-0.036 ms`)**, total scopes `20.009 → 19.496 ms` (**`-0.512 ms`**), `diag` norm@6.5k **`23.74 → 23.10 ms` (`-0.64 ms`)**.
+7. **Stage 7 (vkd3d `INDIRECT_ARGUMENT` L0/K$ fix, vectorized 1024×4 1-atomic clamp, `UAV -> UAV` buffer barriers, post-RTAS PFP trim):**
+   - **`patches/vkd3d.patch` (`command.c`):** Stopped unconditionally attaching `VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT` to `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT` / `D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT` (gating `COMMAND_PREPROCESS` on `device->device_has_dgc_templates` and emitting local compute acquire barriers in the 3 rare compute-emulated predication / multi-dispatch-indirect-count helpers), finally enabling Stage 4's RADV fix across all ~120 `waits::CLAMPED` / `CLAMPED_RENEWED` barriers/frame.
+   - **`indirect/batch.rs`:** Defaulted wide shape to `1024 jobs, 4 sources` (`BY_SOURCE = 0.0` in play; `VICTORY_INDIRECT_BATCH_SOURCES=8` available), vectorized `Load3`/`Load4` + `Store3`/`Store4` (eliminating dynamic `record[5]` indexing), added zero-barrier/zero-LDS `n <= 1` path, `8×8` scan for `17..=64` + `16×16` for `65..=256`, single-atomic `InterlockedAdd` (+ overflow `InterlockedMin`), and vectorized `globallycoherent` `Store4`/`Store3` `renew`. **`floor_clamp` microbenchmark on RX 7900 XT (2.825 GHz):** default wide pass dropped **`4.94 → 3.06 us/pass` (`-1.88 us`, `-38.1%`)**; 256×4 dropped `3.82 → 2.93 us/pass` (`-23.3%`).
+   - **`waits.rs` & `hwrt.rs`:** Dropped `UNORDERED_ACCESS` from `CLAMPED_RENEWED.AccessAfter`; routed pure shader `UAV -> UAV` global/texture barriers through `record_buffer_or_global` while preserving `tex_dirty` for subsequent transitions out of UAV; dropped redundant `COPY_RAYTRACING_ACCELERATION_STRUCTURE` from `rtas_post_{blas_wave,tlas,copy}_barrier` (`copy_rtas_barrier` runs before every AS copy) and vectorized 32-bit `clamp_ib` index loads (`Load3`).
+   - **2-min `diag` GPU scope check (`profile-stage7-scopes.log` vs `profile-stage6-scopes.log`, 148 samples):** `port: clamp pass` **`0.627 → 0.545 ms` (`-0.082 ms`, `5.97 → 5.09 us/pass`, `-14.7%`)**, `port: named barrier` `186 → 163` calls/f (`0.171 → 0.163 ms`), `diag` norm@6.5k **`23.10 → 23.06 ms` (`-0.68 ms` vs Stage 4)**.
+   - **Pre-run expectation vs 6-min BuildWatch HWRT (`20261210-141031-rt-buildwatch`, `bench-stage6-7.log`, `samples-20261210-141032.csv`, go UTC `2026-12-10T13:10:38`):**
+     - **Expected:** `~20.1–20.4 ms @ 6.5k` (`~49.5–51.0 fps` raw), `0` HWRT losses, `~1.0 GB` HWRT VRAM, `BY_SOURCE = 0.0`.
+     - **Measured:** **`49.3 fps` raw** (`16,279` frames in 330 s; **`+7.6 fps` over `f02f3524` `41.7`**, **`+5.5 fps` over best PR run `#809` `43.8`**, **`+7.9 fps` over `unstable` baseline `41.4`**) | **`20.0 ms` median (`50.0 fps`)** | **`31.9` 1% low** (`+5.4` vs `f02f3524`) | `19.6` 0.1% low | **`31.4 ms` p99** (`-6.3 ms`) | `17` `>50 ms` / **`0` `>100 ms`** | `6,474` mean draws | **`20.97 ms @ 6.5k` (`47.69 fps`, `+6.36 fps` vs `f02f3524` `41.33 fps`; OLS `20.98 ms` / `47.67 fps`)** | `97.6%` card busy / `94.6%` sysfs `gpu_busy` / `2663 MHz` mean sclk / `185 W` | `989 MB` HWRT VRAM, `0` compactions, **`0` unbound TLAS across `735,932` lookups**, `BY_SOURCE = 0.0`, `buf-only 515/673`, `0` GPUVM faults, spotless `2560×1440` screenshot.
+     - **What the expectation got wrong:** Raw FPS (`49.3 fps`, `median 20.0 ms`) landed right in the expected band and `diag` confirmed the `-0.68 ms` GPU gain (`23.74 → 23.06 ms`), while 6-min release draw-normalized `@ 6.5k` landed at `20.97 ms` (only `-0.06` to `-0.25 ms` below Stage 4's `21.03–21.22 ms` rather than `20.1–20.4 ms`), because dynamic sky/cloud weather shaders (`6f225b64`, `b74ef432`, `a4169662`, `ccb2ef0f`) and route traffic/camera timing swing `frame_ms` by `±0.3–0.5 ms` independently of draw count.
+   - **2-min `nort` sanity check (`20261210-143318-nort-buildwatch`, `bench-stage6-7-nort.log`, `samples-20261210-143319.csv`, 90 s scored, `4,554` frames, shared rev-17 HWRT cache, `0` rebuilt):** **`50.6 fps` avg** (`49.4` prior 2-min `nort`), **`35.7` 1% low** (`33.7`), **`24.6` 0.1% low** (`20.1`), `19.6 ms` median (`19.8`), **`28.0 ms` p99** (`29.7`), `59.3 ms` longest (`75.3`), `2` `>50 ms` / `0` `>100 ms`, `15.8 GB` VRAM, `0` errors, spotless screenshot.
+
+
+## 2026-12-10 / 2026-12-11 — Tree LOD Popping, Blank/Recycled-VRAM Texture Pop-In, and Shadow/HWRT Callback Fixes (`fix/tree-lod-popping`)
+
+Branch `fix/tree-lod-popping` off `unstable` (`4c130877`), measured on RX 7900 XT 20 GB (2560×1440, BuildWatch 1440p FSR 4 Quality Series X `downtown` 2-min HWRT benchmarks + manual playtests on Shoeless Keys bridge / Catalan Key road).
+
+### 1. Tree 3D↔Impostor LOD Sync & Series X Ultra Defaults (`crates/victory-loader/src/detail.rs`, `apps/victory/src/run.rs`, `presets/`, `run.conf.default`, `launcher/`, `README.md`)
+
+- **Problem:** Roadside trees popped in/out and snapped shape at ~50–60 m (`tree_issues.mp4`). Raising only `treeQuality=3` (`+0x68bd138 = 2.0f`) scaled the octahedral impostor near-cull distance 2× while leaving 3D drawable far-LOD and entity-LOD cutoffs at 1×, creating a ~200 ms empty-sky dead zone. A first attempt hooking global `GetLodScale` (`+0x4e656e0`) fixed the ~60 m gap but caused 117–700 ms close-range vanishes (`Video_2026-12-10_20-08-23.mp4`) because `+0xde1d20` (`[batch+0x2d2]`) scaled `LOD0..LOD_{n-1}` 2× while `+0x6dfe0` stayed 1×, leaving the bitwise-AND empty.
+- **Change:**
+  - Defaulted `VICTORY_TREE_QUALITY=3` and `VICTORY_FOLIAGE_TIER=3` on Series X (keeping Series S stock), added `VICTORY_TREE_DIST_SCALE` (`0.25..=4.0`), and wired presets/menu/launcher/README.
+  - Installed surgical entry thunks at `GetDrawableLodDistances` (`+0x5579ce0`, scaling ONLY `out_lodDists[last_lod]`, keeping `LOD0..LOD_{n-1}` at 1.0×) and `GetEntityLodDistances` (`+0x4e65350`, scaling `out[0]` + `out[1] = out[0] + 20.0f`), floored against the exact `+0x5070530` impostor near-cull formula (`arch->nearDist * [+0x7676738] * max([+0xa15e100], [+0xa15e180]) * max(1.0, [rcx+0x328] * [+0x68bd190]) + [rcx+0x334] + 20.0f`).
+  - Disassembly of `fn_de1d20` (`+0xde1ddc..+0xde1e89`) revealed it overwrote `lodDists[last_lod]` at `+0xde1e1f` (`vmovss [rsp+rax*4+0x60], xmm0`) with `fn_5070530(...) + 5.0f`, wiping out the `+20.0f` overlap before `fn_5173f60` computed `[batch+0x2d2]`, and both tree batch ctors (`type 0x06` `+0x4f43844/870`, `type 0x1b` `+0x118edc2/dfc`) zero-initialized `[batch+0x2d1/0x2d2] = 0x0000`. Added a zero-clobber inline trampoline at `+0xde1e1f` preserving `max(xmm0 + 20.0f, [rsp+rax*4+0x60])` and switched the 4 ctor initializers to RAGE 9's `0x0f0f` all-LODs sentinel.
+- **Outcome:** User confirmed general tree LOD transitions are much better than before with no close-range vanishes. However, a 1-game-frame empty-sky vanish right at the distant impostor→3D handoff (`impostor_off_frame` → 3D on `+1`, zero Bayer dither) still reproduces at Catalan Key / Shoeless Keys bridge; remaining leads (GPU 76-byte imposter arch buffer `[s4+800]` writer, `[entity+0x130]` `s58` / `[batch+0x14]` writer, and 2-pass HiZ `[batch+0x300]` `ValidateInst`/`ValidateInstInv`) are filed in the tracking GitHub issue.
+
+### 2. Self-Healing Black / Green / Purple Texture Pop-In Fix (`crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/draw.rs`, `crates/victory-hle/src/modules/dstorage.rs`)
+
+- **Problem:** Recycled pool VRAM and not-yet-filled DirectStorage virtual-address texture pages briefly rendered as solid black, green, or purple before self-healing (`black_textures_back_rare_occurence_also_seen_in_green_and_purple.mp4`).
+- **Change:**
+  - Switched blank-page deferral grace from frame-counted `BLANK_GRACE_LOOKS = 16` to FPS-independent wall-clock `BLANK_GRACE_MS = 1800` ms (`Waiting.blank_since`), tightened `BLANK_RECHECK_FRAMES` to `4` (max 16-frame backoff), fixed `should_wake_on_write` to wake `blank_looks > 0 && looks == 0` slots, and guarded the partial-map (`mapped < len`) branch with `is_all_zero_quick` + `defer_blank`.
+  - Switched `refresh_slot_remade` and `refresh_placed_at` to `ready_only = true` (re-queuing `needs_upload_retry` slots) and called `HostHeap::unmake_if_unready` on failed `bring_bake_sources` uploads so un-uploaded recycled VRAM is never exposed at `MostDetailedMip = 0`.
+  - Registered `watch::queue_span` at `enqueue_request` in `dstorage.rs` for virtual-address reads (`PAGE_DESTINATION == 0`) and preserved `read.queued` across `submit()`.
+- **Outcome:** **User confirmed fixed** across Round 2 & Round 3 playtests (zero black/green/purple pop-ins observed). On 2-min BuildWatch HWRT (`20261210-220423-rt-buildwatch`), `picked_blank` dropped `4,991 → 2,963` (`-41%`), `filled later` dropped `244 → 115` (`-53%`), load-in `filled later` dropped `113 → 6` (`-95%`), and `va_reuse kept` dropped `4×` (`25,467 → 6,027`).
+
+### 3. Scalar `R32_UINT` Shadow Tile/Cascade Lowering & Per-Lane HWRT Callback Lowering (`crates/victory-shader/src/emit/{cascade_tiles,hwrt_callbacks,rayquery,lower,mod}.rs`, `crates/victory-gpu/src/{shader_cache,pipeline/known}.rs`, `apps/victory/src/warm.rs`)
+
+- **Changes:**
+  - Added `cascade_tiles.rs` (expanded from `origin/old-main` PR #669's 4 shaders to all **30** verified build 1.0.2.1 `R32_UINT` shadow shaders: 5 tile-list/RT classifiers, 3 active Series X Raster classifiers `CS_ShadowUnifiedClearRaster` / `CS_CalcRasterClassificationListCounts` / `CS_WriteRasterClassificationResults`, 4 `CS_RTDistantShadowTrace*_Tiled`, 8 `CS_ShadowRenderTiledCascades*`, and 10 `CS_ShadowRenderTiledMisc*`) lowering `(0, 480)` UAV and `(0, 40)` SRV accesses as `bufferLoad.i32` / `bufferStore.i32` (preventing `NanGuard::RawStore` scrubbing of packed uint flags).
+  - Fixed lifted `RayQuery` candidate callbacks in `rayquery.rs` + `lower.rs` (`collect_divergent_callback_ops` + `s_mulk_i32`/`s_addk_i32`/`s_cmovk_i32`/`s_cmpk_*` RMW fix in `is_explicit_read`): on console Template B (`image_bvh_intersect_ray`), outer TLAS traversal is wave-shared so foliage alpha-test callbacks emitted bare `v_readfirstlane_b32` and uniform `s_load_dwordx8` bindless texture loads without a waterfall loop; under DXR 1.1 `RayQuery::Proceed()`, candidate hits are per-lane. Propagating candidate taint now keeps those `v_readfirstlane_b32` reads per-lane (identity instead of `dx.op.waveReadLaneFirst`) and marks candidate-tainted dynamic `s_load_*` bindless loads `NonUniformResourceIndex`, with targeted cache/warm invalidation for all 25 affected RT shaders in `hwrt_callbacks.rs`.
+- **Offline verification:** `victory-shader` 322/322 portable + 63/64 local RT programs lifted (`319/319` `bvh32`, `0` DXIL validation failures via `dxil.dll`), `victory-core` 43/43, `victory-loader` 121/121 (Wine), `victory-hle` 264/264 (Wine), `victory-gpu` 627/627 (Wine), `launcher/tests` 106/106, all 7 `tools/test-*.sh`. `./run.sh shaders` (`25,694` cached) and `./run.sh warm` (`99,929/99,929` pipelines, `0` refused, `0` crashed).
+- **Outcome:** Both fixes are real compiler/runtime correctness improvements and improved benchmark stability, **however** the user confirmed the razor-sharp `16×8` render-resolution foliage shadow tile flicker (`chronologically_1_tree_shadow_block_flickering.mp4`, e.g. `x_render=[1072..1088)/[1088..1104), y_render=[240..248)` at `1706×960` FSR Quality) still reproduces. Follow-up A/B isolation (`VICTORY_HW_RT=0` vs `VICTORY_BVH_BUILDER=0`) and remaining `16×8` direct-shadow leads (`CS_ShadowRenderTiledCascades*CB*` Wave64 `0x08a34..0x08b38` / `0x0adac..0x0ae90` depth-discontinuity & `s_bcnt1_i32_b64` branches, plus the 1 non-tabled changed shader from `./run.sh shaders`) are recorded in the tracking GitHub issue.
+
+### Measured Runs (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, HWRT on)
+
+| Run | Mode / Scope | Avg FPS | 1% / 0.1% low | Median / p99 ms | >50 / >100 ms | Peak VRAM | HWRT TLAS / losses | Blank `filled later` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| `20261210-220423-rt-buildwatch` (Round 1: tree LOD + texture fix + 13-shader `cascade_tiles`) | 2-min `downtown` (90 s scored, 4,100 f) | 45.6 | 30.0 / 16.4 | 21.3 / 33.3 | 7 / 0 | 14.3 GB | 0 losses | 115 (load-in 6) |
+| `20261211-001957-rt-buildwatch` (Round 3: + `fn_de1d20` / ctor sync + 30-shader `cascade_tiles` + HWRT per-lane callbacks) | 2-min `downtown` (90 s scored, 4,178 f; `2026-12-10T23:20:41`, `samples-20261211-001958.csv`, 6,395 mean draws) | **46.4** | **30.8 / 23.0** | **20.9 / 32.5** | **2 / 0** | 14.6 GB | 248,669 / **0** | 121 |
+| `play-20261210-221538.log` (Round 2 user playtest) | Manual play (Shoeless Keys / Catalan Key) | 47.5 | — | 20.4 (48.9 fps) | — | — | 0 losses | — |
+| `play-20261211-002909.log` (Round 3 user playtest, `samples-20261211-002910.csv`, 42 × 5 s windows, 6,119 mean draws) | Manual play (Shoeless Keys / Catalan Key) | **49.4** | worst-10% 42.4 | **20.2** (49.5 fps) | 0 dropped | — | 410,630 / **0** | 147 (flat final 30 s) |
+
+- **What the expectation got wrong:** Expected the `fn_de1d20` + ctor `0x0f0f` fix to close the distant 1-frame tree handoff blank and the HWRT Template B per-lane callback + 30-shader `R32_UINT` fixes to eliminate the `16×8` foliage shadow tile flickering. Neither visual artifact was eliminated in live playtest despite fixing proven bugs in both code paths; performance improved slightly (`45.6 → 46.4 fps`, `0.1%` low `16.4 → 23.0 fps`, `>50 ms` `7 → 2`).
+
+
+## 2026-12-11 — Wave 1 Quick Wins & Bugfixes (`feat/wave1-quick-wins`, Plan 01)
+
+Branch `feat/wave1-quick-wins` off `unstable` (`9971227d`), **zero `RADV_BUILD_ID` bump, zero `VICTORY_SHADER_SOURCE_HASH` bump, zero pipeline rewarm** (`a8991d716c084a93` preserved across all 99,929 pipelines).
+
+### Changes
+
+1. **Early Pipeline Warm, `.pso` RAM Preloader, Crash-Poison Tracking & RSS-Gated Heavy Compiles (`config/early-pipelines.seed.txt`, `apps/victory/src/{main,warm,run}.rs`, `crates/victory-gpu/src/{host.rs,pipeline/{prepared,make,library,known}.rs}`, `run.sh`, `launcher/`):**
+   - Shipped `config/early-pipelines.seed.txt` (`6,139` verified 32-hex pipeline keys ordered by `first-use-x.txt` → `first-use-s.txt` → `early-pipelines.txt`) merged with learned `early-pipelines.txt` (protected by `early-pipelines.lock`).
+   - Fixed `warm.rs` `--used` / `--again` selection (`select_pipelines`), added `--all` (`VICTORY_WARM_ALL=1` / `VICTORY_WARM=all`), scoped end-of-run missing check to the active set, restricted `prune_sets` to full runs, and added persistent 3-strike crash-poison tracking via `warm-state.txt`.
+   - Defaulted `./run.sh warm` and startup prewarm to `--used` (`6,139` early pipelines instead of `99,929` synchronously), launching an idle background `um-warm-rest.service` (`Nice=19`, `CPUSchedulingPolicy=idle`, opt-out `VICTORY_WARM_REST=0`) after clean non-benchmark exits to warm the remaining tail; Xmemlauncher readiness reports `"Ready (fast start)"` + background tail status.
+   - Added background `.pso` RAM preloader (`victory-pso-preload`, up to `256 MiB` scaled down on low-RAM hosts, off-thread blake3 verification, evict-on-first-use + 60 s idle / memory-pressure trim, opt-out `VICTORY_PSO_PRELOAD=0`).
+   - Added RSS + container-size gated `HeavyGate` (`HEAVY_CONTAINER_BYTES = 48 KiB`, RAM tiers `<=24G: 2`, `<=40G: 4`, `>40G: 8`, 2 GiB reserve + 75% working-set ceiling, 30 s starvation guard) on cold pipeline compiles.
+2. **FrameGen HDR Swapchain Format Mismatch on `ResizeBuffers` (`crates/victory-gpu/src/{framegen,host}.rs`, PengVIn `#1957`):**
+   - Added `Presentation::on_format_or_size_changed` + `reset_for_format_or_size` dropping cached `Direct`/UI surfaces on resize and invalidating FFX generator state on format change; recreated presenter when AMD FFX proxy swapchain format changes (`p.framegen.is_some() && p.format != format`) and reset `direct_composer` alongside `composer`.
+3. **FSR 4 Pre-Exposure Scale Guard (`crates/victory-hle/src/modules/fidelityfx.rs`, PengVIn `#1378`):**
+   - Added `effective_pre_exposure` scaling `dispatch.settings[3]` by `9.6 / 1024.0` whenever the title binds its `-10 EV` 1×1 exposure texture (`resources[3] != null`), while passing `pre_exposure` unchanged when `exposure` is unbound.
+4. **Pool 2 + Transient Page Expansion (>1440p) + Even Render-Size Clamp (`crates/victory-loader/src/{near,pool_sizes,resolution}.rs`, `apps/victory/src/{fsr,run}.rs`, `crates/victory-gpu/src/host/panel.rs`, `run.conf.default`, `launcher/`, PengVIn `#1802`/`#1772`/`#1374`):**
+   - Added Windows ±1.5 GiB near-image allocator (`near.rs`), automatic Pool 2 (`0x6186268`/`0x61862b8`, up to `4095 MiB`, `3223 MiB` at native 4K) and transient page expansion (`0x1d488ac`, up to `4095 MiB`, relocating the `>16,384`-page pointer array across all 4 `lea` sites in `ARRAY_USES`), and even render-size clamping (`OWN_SIZE` `0x7e947b` + `FSR_SIZE` `0x28ef6c8`, applied after `apply_asked`/`apply_output`).
+   - Lifted `7ea84bb1`'s `0.67` 4K `VICTORY_RENDER_SCALE` cap (unlocking native 4K, fixing `#1017` properly) and updated launcher/F1 advisories (`16 GiB+ VRAM recommended at 4K`).
+5. **Remove Obsolete Indirect Batch Limits (`crates/victory-gpu/src/{indirect.rs,indirect/batch.rs}`, PengVIn `#1976`):**
+   - Removed the obsolete `GROUPS = 1u << 20` total-group dispatch cap and `MOST_DRAW = 1u << 23` single-draw vertex cap from both `SOURCE` and `RECORD` (kept byte-identical), rejecting invalid `y/z > 65535` dispatches cleanly to `(0, 0, 0)` with 0 budget cost and saturating `cost` overflow-safely against `BUDGET`.
+6. **RDNA 4 `radv_gfx12_hiz_wa=partial` Default & `#2087` `DISCARD` Audit (`run.sh`, `README.md`, PengVIn `f0370ca6d`):**
+   - Exported `radv_gfx12_hiz_wa=partial` by default (opt-out `VICTORY_GFX12_HIZ_WA=0`, respects user env var; no-op on RDNA 2/3).
+   - Audited `crates/victory-gpu/src/{list,waits}.rs`: `VIctory-xmem` runs over D3D12/`vkd3d-proton` with zero `D3D12_TEXTURE_BARRIER_FLAG_DISCARD` / `VK_IMAGE_LAYOUT_UNDEFINED` transitions, and live 4K + 1440p shoreline screenshots showed zero `#1578` water-fringe corruption; `#2087` discard-zero hook confirmed N/A.
+7. **In-Place 3-Bug Weather Schedule Fix (`crates/victory-loader/src/weather.rs`, `apps/victory/src/run.rs`, `run.conf.default`, `launcher/`, PengVIn `#1209`):**
+   - Added `VICTORY_WEATHER=fix` (`WeatherMode::Fix`) fixing shifted `hold_until` + `time_offset` (`+0x2371de8`, `+0x2371c83`, `+0x2371ce8`, `+0x2370e5a`), day-0 unsigned underflow (`+0x2370f28`), and `CLEAR_WEATHER_TYPE_PERSIST` (`+0x3eb8516`) with Windows `RtlAddFunctionTable` unwind metadata, while preserving stock default `game` and backwards-compatible `varied` (Darner / VI-Patch).
+
+### Offline Verification (`0` failures across all suites)
+
+- `bash -n run.sh`, all 7 `tools/test-*.sh`, `launcher/tests` (`110/110`), portable Rust (`victory-core` 45 + `victory-formats` + `victory-shader` 322), Windows Wine suites: `victory-loader` (`129/129`), `victory-hle` (`265/265`), `victory` (`33/33`), `victory-gpu` (`633/633`, including real-GPU execution on RX 7900 XT of `warp_allows_large_draws_and_multi_axis_dispatches_within_budget`, `host_batch_passes_pass_their_check`, `card_runs_wide_indirect_dispatches`), UM card test (`pages_move_between_ram_and_card_with_their_bytes` passed), and 15/15 retail PE byte-for-byte site checks against `game_scarlett_master.exe`.
+- `./run.sh warm` (`--used` default, `local/run/warm-wave1-used.log`): completed in **7 s**, `6139/6139` early pipelines ready (`99929/99929` total preserved, `0` failed, `0` poisoned, cache key `a8991d716c084a93` unchanged).
+
+### Measured Runs (RX 7900 XT 20 GB, HWRT on, `BENCH_NO_RESTART=1`, `./tools/sample.sh` armed)
+
+| Run | Mode / Scope | Avg FPS | 1% / 0.1% low | Median / p99 ms | >50 / >100 ms | Peak VRAM | Mean Draws | HWRT losses |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `20261211-001957-rt-buildwatch` (Baseline `9971227d`) | 2-min BuildWatch 1440p FSR 4 Q `downtown` (90 s, 4,178 f) | 46.4 | 30.8 / 23.0 | 20.9 / 32.5 | 2 / 0 | 14.6 GB | 6,395 | 0 |
+| `20261211-012422-rt-buildwatch` (Wave 1, `play-wave1-buildwatch.log`, `samples-20261211-012423.csv`) | 2-min BuildWatch 1440p FSR 4 Q `downtown` (90 s, 4,059 f) | 45.1 (`46.3` over 25×5 s) | **32.3 / 25.8** | 21.9 / **30.9** | **1 / 0** (max 53.7 ms) | 14.7 GB | 7,139 (+744) | **0** (29.22M) |
+| `20261211-012105-rt-conf` (Wave 1 `#1017` Native 4K, `play-wave1-native4k.log`, `samples-20261211-012106.csv`) | 2-min Native 4K (`3840×2160`, `VICTORY_RENDER_SCALE=1.0`, FSR off) `downtown` (90 s, 2,406 f) | **26.7** | **21.2 / 16.3** | 37.3 / 47.1 | 12 / **0** (max 62.0 ms) | 16.7 GB | ~6,789 | **0** (17.65M) |
+
+- **Expected vs measured:**
+  - **Native 4K (`#1017`):** Passed cleanly past frame 64 (`0` `int3` crashes, `0` `>100 ms` spikes, `16.7 GB` steady peak VRAM): patched Pool 2 to `3223 MiB`, transient pages to `1498 MiB` (23,968-page array relocated to `0x6fffecc90000`), and both upscalers' even render size.
+  - **`.pso` preloader:** Preloaded `1,822–1,894` early `.pso` blobs (`256 MiB`) into RAM in `1.97–2.08 s` during startup; BuildWatch 1440p lows improved (`1%` `30.8 → 32.3 fps`, `0.1%` `23.0 → 25.8 fps`, `p99` `32.5 → 30.9 ms`, `>50 ms` `2 → 1`). The `-1.0 ms` raw median difference (`20.9 → 21.9 ms`) tracks `+744` mean draws/frame (`~0.89 ms` at `1.2 ms / 1k` draws).
+  - **What the expectation got wrong:** Expected FSR 4 pre-exposure scaling (`9.6 / 1024.0`) to engage on BuildWatch FSR 4 Quality runs; the live `first_dispatch` log showed `exposure=false` (`backing_extents[3]=None`, `title_pre_exposure=1.0`, `pre_exposure=1.0`) because `VIctory-xmem` leaves the retail FidelityFX constructor's `AUTO_EXPOSURE` flag (`+0x56d9cdc`) untouched (`flags=0x29`). `effective_pre_exposure` therefore passed `1.0` unchanged (preserving clean exposure) and stands ready to scale by `9.6 / 1024.0` whenever `resources[3]` is bound.
+
+
+
+## 2026-12-11 — Wave 2 Mesa / RADV Winsys, UM Lock Contention & GFX12 Runtime Hardening (`feat/wave2-mesa-radv-winsys-um`, Plan 02)
+
+Branch `feat/wave2-mesa-radv-winsys-um` off `unstable` (`3f0dff5c`), **zero `RADV_BUILD_ID` bump (`fcfd0d2d512d5819`), zero `crates/victory-shader/` edits, zero pipeline rewarm** (`a8991d716c084a93` preserved across all `99,929` pipelines).
+
+### Changes (`patches/mesa.patch`, `setup.sh`, `patches/linux-pv/`, `crates/victory-gpu/src/um.rs`)
+
+1. **Userspace Pre-Lock `ahead_wait` + Zero-Syscall User-Fence Fast Path (`radv_amdgpu_cs.{h,c}`):**
+   - Mapped `ctx->fence_map` (`4096` B GTT user-fence BO) in `radv_amdgpu_ctx_create()` and tracked `ahead_last_seq` / `ahead_done_seq` per `(ip_type, ring)`.
+   - Placed unlocked pre-wait `radv_amdgpu_ctx_ahead_wait(ctx, ..., /*in_lock=*/false)` for gang follower & leader IPs at the top of `radv_amdgpu_winsys_cs_submit()` **before** `radv_amdgpu_um_flush()`, `global_bo_list.lock`, `um->bo_lock`, and kernel `vm->root.bo->resv`, with a zero-syscall user-fence read fast path (`uf > seq`), `100 ms` `RADV_AHEAD_CAP_NS` anti-deadlock cap, and in-lock safety guard right before `ac_drm_cs_submit_raw2()`.
+   - Controlled via `RADV_UM_AHEAD_WAIT` (default on), `RADV_UM_AHEAD_LIMIT`, and `RADV_UM_AHEAD_STATS=0` (default off, zero hot-path overhead).
+2. **GFX12 (RDNA 4) Lazy L2 Coherency Before CP Paths (`radv_cmd_buffer.{h,c}`, `meta/radv_meta_buffer.c`, `radv_query.c`):**
+   - Added `radv_lazy_l2_before_cp()` gated on `pdev->info.cp_sdma_ge_use_system_memory_scope` (zero extra flushes on GFX10/11 RDNA 2/3) and checking **both** `l2_wb_pending` and `l2_buf_wb_pending`.
+   - Wired all 4 CP-immediate paths on GFX12: `radv_update_memory_cp()`, `radv_CmdWriteMarkerToMemoryAMD()` (`TOP_OF_PIPE`), `radv_CmdResetQueryPool()`, and `radv_CmdWriteAccelerationStructuresPropertiesKHR()`.
+3. **Off-`um->lock` CPU `PROT_NONE` Unmaps & 64-Stripe `va_stripes` Concurrent `mmap` (`radv_amdgpu_winsys.h`, `radv_amdgpu_bo.{h,c}`, `um.rs`):**
+   - Added `um->va_rwlock`, `um->va_stripes[64]` (`32 MiB` stripes, ascending lock order), `um->page_move_gen`, and `bo->um_dying` under the strict deadlock-free DAG `move_lock -> flush_lock -> bo_lock -> um->lock`, `move_lock -> va_rwlock(wr) -> um->lock`, `va_rwlock(rd) -> va_stripes[0..63] -> um->lock`.
+   - Deferred `PROT_NONE` `mmap()` unmaps in `radv_amdgpu_um_drop()` into coalesced `radv_amdgpu_um_cpu_unmaps` flushed outside `um->lock` in `radv_amdgpu_winsys_bo_alias_unmap()` and `radv_amdgpu_um_bo_gone()`.
+   - Snapshotted backing fd / paged `um_page_maps[]` (64-entry stack fast path) under `um->lock`, issued `radv_amdgpu_um_cpu_map_snapshot()` `mmap()` **outside `um->lock`** under `va_rwlock(rd) + va_stripes`, and re-verified `um_dying` + `page_move_gen` on re-entry with clean `PROT_NONE` rollback + retry if a concurrent `um_swap` / replica raced; gated frame retirement in `radv_amdgpu_um_settle()` and `radv_amdgpu_um_bo_gone()` with `va_rwlock(wr)` so no frame or dma-buf fd can close or be reused while an off-lock `mmap()` references it.
+4. **Command-Buffer VRAM IB Pool Cache (`ws->ib_cache`) & Video-IP Local-BO Guard (`radv_amdgpu_winsys.{h,c}`, `radv_amdgpu_cs.c`):**
+   - Added a 12-bucket per-winsys VRAM CS IB BO cache covering `4 KiB..2 MiB` power-of-two grown IBs plus `VIctory-xmem`'s exact `80 KiB` (non-GFX/COMPUTE) and `320 KiB` (GFX/COMPUTE) initial IB sizes (preserving `320 KiB` initial GFX/COMPUTE IBs and `RADEON_FLAG_PREFER_LOCAL_BO`, capped at `~20.4 MiB` worst-case / `~14.25 MiB` active buckets), drained in `radv_amdgpu_winsys_destroy()` after tearing down `l2_wb_tail` and `rb_tail`.
+   - Scoped `bo->base.is_local` skip in `radv_amdgpu_cs_add_buffer()` to `AMD_IP_GFX | AMD_IP_COMPUTE | AMD_IP_SDMA` so video rings (`VCN`/`UVD`/`VCE`) keep their BO list entries.
+5. **Diagnostics & Optional GFX12 Kernel Patches (`radv_radeon_winsys.h`, `radv_queue.c`, `setup.sh`, `patches/linux-pv/`):**
+   - Added `ctx_export_last_fence` and `RADV_QUEUE_BO_LOG=<file>` (zero-cost when unset) for queue preamble/scratch/ring BO fault forensics.
+   - Added `meta/radv_meta_buffer.c`, `radv_query.c`, and `radv_queue.c` to `setup.sh` `radv_compiler()` runtime exclusions so `RADV_BUILD_ID` (`fcfd0d2d512d5819`) remains pinned with zero pipeline rewarm.
+   - Added optional GFX12 `amdgpu` recovery/devcoredump kernel patches `patches/linux-pv/0001..0003*.patch` with `patches/linux-pv/README.md` (not applied by `setup.sh`).
+
+### Offline & Live Card Verification (`0` failures across all suites)
+
+- `./tools/patch.sh mesa` + `./setup.sh mesa` in `distrobox development`: **0 errors, 0 warnings**, `radv_compiler()` hash unchanged (`fcfd0d2d512d5819`).
+- `bash -n setup.sh`, `launcher/tests` (`110/110`), Wine unit suites: `victory-gpu` (`633/633`), `victory-hle` (`266/266`), `victory-loader` (`129/129`).
+- Live RX 7900 XT UM card tests (**5/5 passed**):
+  - `um::tests::pages_move_between_ram_and_card_with_their_bytes` (`14.23 s`; `a map` held `um->lock` `0.0 ms` total / `0.0 ms` max across `12.2 ms` / `6.5 ms` max off-lock `mmap()`).
+  - `um::tests::pages_get_a_copy_on_the_card_and_lose_it` (`0.35 s`).
+  - `um::tests::concurrent_striped_alias_map_unmap_and_moves` (new multi-threaded stress test: `480` worker map/verify/unmap ops across 5 × 32 MiB stripes + `6` concurrent replicate/collapse/place/settle rounds: `PASS` in `0.34 s`).
+  - `um::tests::static_write_combined_pools_use_contiguous_vram` (`3.23 s`) and `um::tests::demand_2mib_pools_promote_and_preserve_bytes` (`0.35 s`).
+
+### Measured Run (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, HWRT on, 6-min BuildWatch `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Run:** `local/benchmark/20261211-023141-rt-buildwatch`, log `local/run/play-wave2-bench-6m.log`, telemetry `local/perf/samples-20261211-023142.csv`, go mark `2026-12-11T01:32:24` (`71` 5 s windows, `330 s` scored, `16,173` frames, `0` pipelines rebuilt out of `99,929` in `a8991d716c084a93`).
+
+| Metric | 6-min Baseline (`20261210-141031-rt-buildwatch`) | Wave 2 (`20261211-023141-rt-buildwatch`) | Delta |
+| --- | ---: | ---: | ---: |
+| Raw avg FPS / median ms | 49.3 / 20.0 ms | 49.0 / 20.5 ms (`49.1` 5 s mean) | -0.3 raw (`+96` mean draws) |
+| Draws-normalized @ 6.5k (`frame_ms` / FPS) | 20.97 ms (`47.69 fps`) | **20.84 ms (`47.97 fps`)** (6,596 draws, 20.96 ms mean) | **-0.13 ms (+0.28 fps)** |
+| 1% / 0.1% low FPS | 31.9 / 19.6 | 31.2 / **20.0** | -0.7 / **+0.4** |
+| Lowest 1 s FPS / `min_equiv` | 31.5 / 12.8 | **34.3 / 13.9** | **+2.8 / +1.1** |
+| p99 / longest frame ms | 31.4 / 78.0 ms | 32.1 / **71.7 ms** | +0.7 / **-6.3 ms** |
+| `>50 ms` / `>100 ms` frames | 17 / 0 | 17 / **0** (`0` `>=80 ms`) | 0 / 0 |
+| Peak VRAM | 15.6 GB | **15.0 GB** (`12.95..14.70` checkpoints) | **-0.6 GB** |
+| HWRT losses / clock gaps `>1.4 s` / stalls | 0 / 0 / 0 | **0** (78.85M BLAS) / **0** / **0** | Parity |
+
+- **UM Lock Contention (`unified memory lock:` mean per 10 s window, Wave 1 `play-wave1-buildwatch.log` [16 windows] → Wave 2 `play-wave2-bench-6m.log` [40 windows]):**
+  - `a map` hold: **`80.8 ms → 22.0 ms` (`-72.8%`, 3.7× lower)**; max single hold **`16.3 ms → 2.8 ms` (`5.8×` lower)** even while off-lock `mmap()` still peaked at `16.3 ms` without holding `um->lock`.
+  - `an unmap` hold: **`68.2 ms → 26.9 ms` (`-60.6%`, 2.5× lower)**.
+  - `a flush` wait: **`0.83 ms → 0.43 ms` (`-48.2%`)**; `a map` wait: **`9.5 ms → 7.8 ms` (`-17.9%`)**.
+- **`texture_late` (go → end):** `written_to_shown` `25.38 ms` (`764,928` slots, `8` 5 s intervals `>50 ms`), `new_texture` `29.38 ms` (`0` `>50 ms`), `sharper_level` `28.91 ms` (`0` `>50 ms`); `picked_textures` maxes `touch_wait=0.0 ms`, `settle=0.0 ms`, `page_move=0.0 ms`; `0` `ahead:` caps or held waits; spotless screenshot.
+- **What the expectation got wrong:** Expected `>50 ms` frames to drop from `17` into single digits and `1%` low / `p99` to beat `31.9` / `31.4 ms`; instead `>50 ms` stayed at `17` and `p99` moved `+0.7 ms` (`32.1 ms`) while the worst-case tail improved clearly (`longest_ms 78.0 → 71.7 ms`, `lowest` 1 s `31.5 → 34.3 fps`, `0.1%` low `19.6 → 20.0 fps`), draws-normalized throughput edged up (`+0.28 fps`), peak VRAM dropped `-0.6 GB`, and `um->lock` hold time fell `61–73%` (`max` hold `5.8×` lower) — confirming the remaining 17 `>50 ms` spikes on RX 7900 XT are GPU-bound / streaming frames (`99.4%` GPU busy) rather than `um->lock` or `sched_jobs` stalls.
+
+
+## 2026-12-11 — Wave 3: ACO/NIR Fixes, Direct RADV Hardware Shader Bridges & Pipeline Metadata Parity (`feat/wave3-shader-aco-bridges`)
+
+Branch `feat/wave3-shader-aco-bridges` off `unstable` (`e1d13e2e`, plus `docs/CONTRIBUTOR-HARDWARE.md` in `6497814`). Single coordinated `RADV_BUILD_ID` bump (`e37a4b9c1f02d8654e9a31c7b8d4026f91e5a8c3` / `radv_compiler()` hash `11527235a7b6d0cb`) and `FORK_TRANSLATOR_REVISION` bump (`17 → 18`), producing pipeline cache set `native-shadow-bounds-1+cull-write-pages-1-6656bc856a551f56`.
+
+### Changes
+
+1. **Mesa / ACO / NIR Compiler Fixes & Diagnostics (`patches/mesa.patch`, `setup.sh`):**
+   - `aco_spill.cpp`: attached `memory_sync_info(storage_vgpr_spill, semantic_private)` to all 4 `ds_write_addtid_b32` / `ds_read_addtid_b32` spill sites so LDS VGPR spills cannot reorder across LDS barriers.
+   - `aco_insert_waitcnt.cpp`: narrowed `deallocate_vgprs()` wait to `imm.vs` only (instead of stalling on unrelated VMEM/LDS/export counters).
+   - `aco_optimizer.cpp`: fixed `s_lshl{1..4}_add_u32` carry clobber guard (`!ctx.uses[info.defs[1].tempId()]` for both `s_add_u32` and `s_add_i32`), restricted `create_fma_cb` exact-multiply check to `fabs(val) != 1.0`, and guarded `apply_f2f16` / `opt_split_cvt_pkrtz` with `isNoContract()` so `dx.precise` `v_fma_f32` + `v_cvt_f16_f32` preserves exact double-rounding.
+   - `aco_optimizer_postRA.cpp`: guarded `try_optimize_branching_sequence` against intermediate reads of `exec_wr_def` physical registers.
+   - `nir_opt_uadd_carry.c`: fixed `hash_borrow_instr` indexing `alu->src[i]`.
+   - `radv_shader.c`: added `RADV_SHADER_VA_LOG=<file>` (zero-cost when unset) logging compiled shader binary VA ranges for GPUVM instruction-page fault forensics.
+   - `ac_nir_lower_tex_coords.c`, `aco_select_nir.cpp`: skipped `prepare_cube_coords` when `GLSL_SAMPLER_DIM_CUBE && is_array && coord_components == 3`; fixed `tg4` `level_zero` WQM check (`!has_bias`) so `image_gather4_b` keeps WQM; relaxed the `tg4` GFX11+ assert to allow offset-free `image_gather4`/`_l`/`_b`.
+2. **Direct DXIL → `dxil-spirv` → RADV Hardware Bridges (`patches/mesa.patch`, `patches/vkd3d.dxil-spirv.patch`, `crates/victory-shader/src/emit/{mod,shader,lower,bitcode/opt,bitcode/census}.rs`, `crates/victory-gpu/src/{um,host}.rs`):**
+   - Added `set_host_radv(bool)` / `host_radv()` (auto-enabled on Linux/RADV when `rdna && um::available() && VICTORY_RADV_BRIDGES != "0"`, leaving Windows/Adrenalin/WARP on 100% standard DXIL; included in `host_settings()[4]` bits `4..7`).
+   - **`RADV.alu` `fma_f32_to_f16_amd` (`VICTORY_RADV_BRIDGES` bit `1`, `OP_RADV_FMA_F16`):** lowers `v_fma_mixlo_f16` / `v_fma_mixhi_f16` (including native `clamp` via `mode=2`) straight to single-rounding hardware `v_fma_mixlo_f16` / `v_fma_mixhi_f16`.
+   - **`RADV.tex_gather` (bit `2`, `OP_RADV_TEX_GATHER`):** lowers `image_gather4_l` (2D / 2DArray / Cube), `image_gather4_b`, and pixel `image_gather4` to 1 native hardware `image_gather4_l`/`_b`/implicit op instead of 4× `textureLoad` + ~20 ALU; folds `image_gather4_l_o` signed 6-bit texel offsets into normalized `(u, v)` at the target mip level (`max(w0 >> min(mip, levels - 1), 1)`) so 1 hardware `image_gather4_l` works across GFX10, GFX11, and GFX12 (GFX11/12 lack `image_gather4_l_o`).
+   - **`RADV.cube_raw` (bit `4`, `OP_RADV_CUBE_RAW`):** passes pre-projected `(s, t, face)` and 2D face-space `(ddx, ddy)` straight through to `nir_tex_instr` (`GLSL_SAMPLER_DIM_CUBE`, `is_array=true`, `coord_components=3`), eliminating `cube_direction()` + `nir_cube_amd` + `getDimensions`/`sqrt`/`log2` on cubemaps and restoring native `image_sample_d`/`_cl`/`_l`/`_lz`/`_b`/`_c` + cube-array (`face + 8 * slice`) parity (keeping 3D `cube_direction` only for compute-shader quad finite-differencing).
+   - **`RADV.alu` `pack_2xf16` / `f32_to_f16_lo` (bit `8`, `OP_RADV_PACK_2XF16` / `OP_RADV_F32_TO_F16_LO`):** lowers `d16` image fetches and non-integer typed `buffer_load_format_d16_*` to direct `nir_f2f16` + `nir_pack_32_2x16_split` / `nir_u2u32`, allowing RADV's existing `nir_opt_16bit_tex_image` to lower them to native hardware `d16` (half VGPRs, zero `v_cvt_pkrtz_f16_f32`).
+3. **VOP3P Dot & Graphics Pipeline Metadata Parity (`crates/victory-shader/src/{native.rs,emit/mod.rs,emit/lower.rs}`, `crates/victory-gpu/src/pipeline/host.rs`):**
+   - Added `v_dot2_f32_f16` (VOP3P with `opsel`/`opsel_hi`/`neg`/`neg_hi`/`clamp`) and `v_dot2c_f32_f16` (VOP2) lowering.
+   - Decoded `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL` (`0x120`, bit 0 `OVER_RAST_ENABLE`) into `RenderState::overestimates()` and wired `D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON` in `pipeline/host.rs`.
+   - Decoded `PA_SC_MODE_CNTL_1` (`0x074`, bit 16 `PS_ITER_SAMPLE`) into `StageIo::Ps { per_sample }`, forcing `PSInfo.SampleFrequency = 1` (`SV_Position` `noperspective sample` `interp = 7` or synthesized `SV_SampleIndex`).
+
+### Offline ACO `shaderstats` A/B & Dropped Non-Wins
+
+Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across **478 real title shaders** (`150` compute pipelines `0..149` + `200` mixed graphics/compute pipelines `500..6470` stride 30 = `328` shaders):
+
+- **4-bridge default (`VICTORY_RADV_BRIDGES=15`: `FMA_F16 | TEX_GATHER | CUBE_RAW | D16_PACK`) on 328 mixed shaders:**
+  - `Instructions`: `633,504 → 626,007` (**`-7,497` / `-1.18%`**, `24` improved / **`0` regressed**)
+  - `VALU`: `341,921 → 336,139` (**`-5,782` / `-1.69%`**), `SALU`: `121,998 → 121,355` (`-643` / `-0.53%`)
+  - `Code size`: `3,710,896 → 3,659,484` (**`-51,412` B / `-1.39%`**), `Inverse Throughput`: `-745` (`22` improved / `0` regressed), **`0` VGPR regressions**
+  - Breakdown: `CUBE_RAW` saved `-7,475` instructions (`-51,424` B) across 20 cubemap shaders (~374 insts/shader); `FMA_F16` saved `-14` insts (`3` improved / `0` regressed); `D16_PACK` folded 6 real `image_sample_*` ops on compute pipeline 53 directly to hardware `d16` (`v_cvt_pkrtz_f16_f32` `57 → 45`, `-120` B) and saved `-8` insts / `-56` B on graphics with `0` regressions.
+- **Dropped before shipping — `F2I_SAT` (`nir_op_f2i32_sat` / `nir_op_f2u32_sat`):** regressed `VGPRs` (`48 → 60` on pipeline 126) and instructions (`+10..+31` across 24/150 compute shaders). Source inspection (`opcodes_llvm_builtins.cpp:1315`) + live silicon verification confirmed `dxil-spirv` already emits 1-op `OpConvertFToS` / `OpConvertFToU` → `v_cvt_i32_f32` / `v_cvt_u32_f32` with exact saturation and NaN→0 while preserving NIR algebraic folds; removed from `victory-shader`.
+- **Dropped before shipping — `DontFlatten` on `begin_guarded`:** produced literally **0 instruction / 0 VGPR / 0 code-size diffs across all 478 shaders** (`150` CS + `328` mixed), because `begin_guarded` wraps side-effecting stores/atomics/exports that NIR's `nir_opt_if` already never flattens; removed from `victory-shader`.
+
+### Offline, Silicon & Warm Verification (`0` failures across all suites)
+
+- `./setup.sh mesa` (**0 errors, 0 warnings**), `./setup.sh vkd3d` (**0 errors, 0 warnings**), `bash -n setup.sh`.
+- Unit & live RX 7900 XT silicon tests: `victory-shader` (`324/324` Linux + `461/461` Wine, including 6 new tests verifying bit-exactness of `RADV.alu` single-rounding `v_fma_mixlo_f16` tie `0x3c01` + clamp, `D16_PACK` hardware `image_load ... a16 d16` + typed buffer, `RADV.tex_gather` `image_gather4_l`/`_l_o` on NPOT `80×45` 4-mip textures, `RADV.cube_raw` across all 6 faces/mips, `v_dot2_f32_f16`/`v_dot2c_f32_f16`, and `OVER_RAST_ENABLE`/`PS_ITER_SAMPLE` + `dxil.dll` validation), `victory-gpu` (`633/633`), `victory-hle` (`266/266`), `victory-loader` (`129/129`), live RX 7900 XT UM card test (`1/1`, `14.01 s`).
+- `./run.sh shaders`: **`25,694` translated in `115 s`** (`0` panics, `0` unsupported-instruction failures; only `195` empty/non-VS/PS/CS/MS containers).
+- `./run.sh warm`: **`6,155 / 6,155` early pipelines in `66 s`** (`0` failed, `0` crashed, `0` refused; median `21.0 ms`, p99 `552.3 ms`, max `1,265 ms`).
+
+### Measured Runs (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, BuildWatch `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Pre-run expectation `[inference]`:** modest GPU frame-time drop of ~`0.2–0.5 ms` (`+0.5–1.2 fps` draws-normalized @ 6.5k) from `CUBE_RAW`, `TEX_GATHER`, `D16_PACK`, `FMA_F16`, and ACO fixes, with `0` HWRT losses, `0` crashes, and spotless visuals.
+- **6-min HWRT runs:**
+  - First run (`20261211-042928-rt-buildwatch`, `play-wave3-bench-rt-6m.log`, `samples-20261211-042928.csv`, go `2026-12-11T03:30:14`) compiled `1,317` first-use pipelines at startup + `74` during the first 90 s (filling `6656bc856a551f56` to `7,469` `.pso` files): `48.5` raw avg, `20.3 ms` median, `25.1 ms` p90, `31.1 / 21.8` 1%/0.1% lows, `40.8 fps` worst-10% 5 s window, **`10 / 0` `>50/>100 ms`**, `15.0 GB` VRAM, `written_to_shown 17.62 ms` (`3` `>50 ms`), `0` HWRT losses (`77.81M` BLAS).
+  - Clean warm-cache run (`20261211-044431-rt-buildwatch`, `play-wave3-bench-rt-warm-6m.log`, `samples-20261211-044432.csv`, go `2026-12-11T03:45:11`, `71` 5 s windows, `4` compiles after go — matching Wave 2's `4`):
+
+| Metric | Wave 2 (`20261211-023141-rt-buildwatch`) | Wave 3 warm (`20261211-044431-rt-buildwatch`) | Delta |
+| --- | ---: | ---: | ---: |
+| Raw avg FPS / median ms | 49.0 / 20.5 ms | 48.8 / **20.3 ms** (`20.3 ms` on first run too) | -0.2 raw (`+148` mean draws) / **-0.2 ms median** |
+| Draws-normalized @ 6.5k (all 71w) | 20.85 ms (`47.97 fps`) @ 6,596 dr | 20.92 ms (`47.80 fps`) @ 6,744 dr | +0.07 ms (`-0.17 fps`, within ±0.2 fps noise) |
+| Heavy exterior `6–8k` / `8–10k` / `10–12k` draws | 46.01 / 41.36 / 36.77 fps | **46.37 / 41.83 / 38.34 fps** | **+0.36 / +0.47 / +1.57 fps** (`-0.14 / -0.28 / -1.07 ms`) |
+| 1% / 0.1% low FPS | 31.2 / 20.0 | 30.9 / **21.2** (`21.8` first run) | -0.3 / **+1.2** |
+| Worst-10% 5 s window FPS | 38.8 | **39.9** (`40.8` first run) | **+1.1** |
+| p99 / longest frame ms | 32.1 / 71.7 ms | 32.4 / 81.7 ms | +0.3 / +10.0 ms |
+| `>50 ms` / `>100 ms` frames | 17 / 0 | **16 / 0** (`10 / 0` first run) | **-1** / 0 |
+| Peak VRAM | 15.0 GB | 15.5 GB (`15.0 GB` first run) | +0.5 GB |
+| HWRT losses / clock gaps `>1.4 s` | 0 (78.85M BLAS) / 0 | **0** (78.17M BLAS) / **0** | Parity |
+| UM `a map` / `an unmap` lock hold mean | 22.0 / 26.9 ms | **21.8** / 27.6 ms | Parity |
+
+- **2-min `nort` run (`20261211-043922-nort-buildwatch`, `play-wave3-bench-nort-2m.log`, `samples-20261211-043923.csv`, go `2026-12-11T03:40:04`, `4` compiles after go) vs `20261211-020949-nort-buildwatch`:**
+  - Heavy buckets: `6–8k` **`48.02 vs 47.92 fps`** (`-0.09 ms`), `8–10k` **`43.81 vs 43.71 fps`** (`-0.06 ms`), `>50 ms` **`2 vs 3`**, `>100 ms` `0`, UM `a map` hold **`22.0 vs 80.7 ms`**; raw `46.8 vs 50.3 fps` due to `+365` higher mean draws (`7,233 vs 6,868`, 1 vs 3 interior `<4k` windows).
+- **`texture_late` (warm RT, go → end):** `written_to_shown` `35.63 ms` (`787,825` slots, `9` `>50 ms`; `17.62 ms` / `3` `>50 ms` on first run), `new_texture` `29.75 ms` (`0` `>50 ms`), `sharper_level` `29.16 ms` (`0` `>50 ms`); `picked_textures` maxes `touch_wait=0.0`, `settle=0.0`, `page_move=0.0`; spotless screenshots across all 3 runs.
+- **What the expectation got wrong:** Expected a uniform `-0.2 to -0.5 ms` gain across all draw counts; instead low-draw interior/sky windows (`2–6k`, where `prep` variance dominates and cubemaps/Hi-Z are light) stayed flat (leaving overall draws-normalized @ 6.5k within noise at `20.92 vs 20.85 ms`), while heavy exterior GPU-bound windows (`6–12k` draws) delivered the expected improvement (**`-0.14 ms` in `6–8k`, `-0.28 ms` in `8–10k`, `-1.07 ms` in `10–12k`**, raising worst-10% windows `+1.1 to +2.0 fps`, `0.1%` low `+1.2 to +1.8 fps`, and median frame time `-0.2 ms` across both 6-min RT runs). Also confirmed on live RDNA3 silicon that seamless cubemap hardware sampling (`SQ_RSRC_IMG_CUBE`, `DISABLE_CUBE_WRAP=0`) uses isotropic LOD even with `image_sample_d`, so `RADV.cube_raw`'s win comes from eliminating `cube_direction` + `nir_cube_amd` + `getDimensions`/`sqrt`/`log2` (~374 insts/shader) and restoring cube-array parity.
+
+---
+
+## Wave 4: HWRT GPU Compute Decode (Quant24 & Rehydrate Meshlet IBs) & FG 4.x Provider Discovery (`feat/wave4-hwrt-gpu-runtime`)
+
+### What Changed
+
+1. **RADV preamble teardown hardening (`6c80f903`, `patches/mesa.patch`, zero `RADV_BUILD_ID` bump):**
+   - `radv_update_preamble_cs()` previously destroyed replaced preamble command streams (`initial_full_flush_preamble_cs`, `initial_preamble_cs`, `continue_preamble_cs`) and replaced scratch/ring/descriptor BOs while prior submissions were still in flight on the queue. With `ws->ib_cache`, live `VM_ALWAYS_VALID` preamble IB BOs could be recycled and overwritten while the GPU CP was fetching them (causing intermittent `0x887A0005` hangs without a GPUVM fault). Added `ws->ctx_wait_idle()` (including gang leader IP when updating a follower) only when replacing existing preambles or ring BOs.
+2. **GPU compute `decode_quant24` and `decode_meshlet_ib` (`crates/victory-gpu/src/hwrt.rs`, `VICTORY_HW_RT_GPU_DECODE=1` default-on):**
+   - Added `decode_quant24` and `decode_meshlet_ib` compute entry points inside `SANITIZE_HLSL`, sharing `sanitize_root`, `SanitizeBind`, the `ensure_inputs_synced()` pre-sanitize UAV barrier, and the coalesced `rtas_pre_build_barrier()`.
+   - **`decode_quant24`:** reads the 32-byte `[bias, swizzle, scale]` header and packed 24-24-16 vertices directly from title memory (zero CPU read, zero `stage` upload copy), unpacks with exact `mad` + swizzle + NaN/Inf/Far classification into `g_counts`, and writes `R32G32B32_FLOAT` into leased device-local `work` VRAM. Handles 100% of aligned Quant24 vertex buffers (`186,771` in 6 min; CPU fallback for unaligned strides).
+   - **`decode_meshlet_ib` (hybrid policy):** decodes one-shot rehydrated static-world meshlet index buffers (`b.is_rehydrate == true`, `99,726` in 6 min) directly on the GPU with fused OOB vertex clamping into `g_counts[0]`, while retaining `DecodedCache` (`cached_meshlet_ib`, compact `R16_UINT`, `~88%` hit rate / `670k` hits) for recurring non-rehydrate skinned meshlet IBs.
+3. **FidelityFX Frame Generation 4.x provider discovery (`crates/victory-gpu/src/framegen.rs`):**
+   - Updated `find_provider` calls in `framegen::load()` to prefer `b"4."` providers with automatic fallback to `b"3."`.
+
+### Offline & Live Silicon Verification
+
+- `victory-gpu` under Wine: **`635 / 635` passed (`0` failed)**, including two new live RX 7900 XT parity tests (`decode_quant24_gpu_matches_cpu_bit_for_bit` across swizzles `0/1/2`, strides `8/12/16`, biases `0/4/8/12`, NaN/Inf/Far; `decode_meshlet_ib_gpu_matches_cpu_bit_for_bit` across multi-meshlet packed tris, winding flips, biases `0/4/8/12`, and OOB clamping) plus live UM card tests (`pages_move_between_ram_and_card_with_their_bytes` and `concurrent_striped_alias_map_unmap_and_moves`).
+
+### Measured Runs (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, BuildWatch 6-min RT `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Pre-run expectation `[inference]`:** Move Quant24 VBs and meshlet IBs onto GPU compute to cut CPU `BLAS prep` substantially, drop `4,203 MB` CPU staging traffic, improve 1%/0.1% lows and `>50 ms` hitches, keep `0` HWRT losses, and hold or improve draws-normalized frame time.
+- **A/B result on recurring skinned meshlet IBs (`20261211-052911` all-GPU vs `20261211-054045` hybrid):**
+  - Decoding *all* meshlet IBs on GPU (`20261211-052911`, `play-wave4-bench-rt-6m.log`, `samples-20261211-052911.csv`) cut `BLAS prep` to `5,274 ms` and dropped CPU staging to `5 MB` (`0.3 MiB` cache), raising 1%/0.1% lows (`31.4 / 22.9`) and cutting `>50 ms` hitches `16 → 5`, **but** running `882,514` `decode_meshlet_ib` dispatches with 2× larger `R32_UINT` outputs forced `+2,596` extra 4 MiB lease buffers (`3,885 → 6,481`) and regressed draws-normalized frame time by `+0.42 ms` (`20.90 → 21.32 ms @6.5k`).
+  - Switching to the **hybrid policy** (`20261211-054045`, `play-wave4-hybrid-rt-6m.log`, `samples-20261211-054045.csv`, all Quant24 VBs + rehydrate meshlet IBs on GPU, recurring skinned meshlet IBs on `DecodedCache`) eliminated the lease explosion (`4,009` vs `3,885`), recovered normalized frame time, and delivered large tail-low and hitch wins:
+
+| Metric | Wave 3 warm (`20261211-044431`) | Wave 4 all-GPU (`20261211-052911`) | Wave 4 hybrid (`20261211-054045`) | Hybrid vs Wave 3 |
+| --- | ---: | ---: | ---: | ---: |
+| Raw avg FPS / median ms | 48.8 / 20.3 ms | 47.1 / 21.3 ms | **48.9 / 20.5 ms** | **+0.1 FPS** / +0.2 ms |
+| Draws-norm @ 6.5k (67w) | 20.90 ms (`47.84 fps`) | 21.32 ms (`46.90 fps`) | **20.97 ms (`47.69 fps`)** | +0.07 ms (within noise) |
+| **1% / 0.1% low FPS** | 30.9 / 21.2 | 31.4 / 22.9 | **32.3 / 22.9** | **+1.4 / +1.7 FPS** |
+| **Min equiv / Lowest 1s FPS** | 12.2 / 31.9 | 11.8 / 31.3 | **13.7 / 35.3** | **+1.5 / +3.4 FPS** |
+| **p99 / Longest spike ms** | 32.4 / 81.7 ms | 31.9 / 84.7 ms | **30.9 / 72.8 ms** | **-1.5 / -8.9 ms** |
+| **Frames `>50 ms` / `>100 ms`** | `16 / 0` | `5 / 0` | **`8 / 0`** | **`-50%` hitches (`-8`)** |
+| **`BLAS prep` CPU time** | 11,241 ms | 5,274 ms | **6,364 ms** | **`-4,877 ms (-43.4%)`** |
+| **CPU staged decode MB** | 4,203 MB | 5 MB | **499 MB** | **`-3,704 MB (-88.1%)`** |
+| Quant24 VB (CPU / GPU) | 196,309 / 0 | 0 / 188,362 | **0 / 186,771** | **100% GPU** |
+| Meshlet IB (CPU / GPU) | 189,439 / 0 | 98 / 882,514 | **80,757 / 99,726** | **100% rehydrates GPU** |
+| Build memory leases | 3,885 (4,701 MB) | 6,481 (6,016 MB) | **4,009 (4,934 MB)** | Flat |
+| HWRT structure memory | 1,035 MB | 1,020 MB | **943 MB** | **-92 MB** |
+| HWRT losses (clamped tris) | 0 (0) | 0 (0) | **0 (0)** (`77.61M` BLAS) | Parity |
+
+- **What the expectation got wrong:** Expected all-GPU meshlet IB decoding to outperform `DecodedCache` outright; live measurement proved that for recurring skinned meshlets (~88% cache hit rate), keeping compact `R16_UINT` hits in `DecodedCache` avoids 600k+/run GPU dispatches and `+2,596` extra 4 MiB lease allocations. With the hybrid split, `BLAS prep` still drops `-43.4%`, CPU staging drops `-88.1%`, 1%/0.1% lows jump `+1.4/+1.7 FPS`, lowest 1 s jumps `+3.4 FPS`, p99 drops `-1.5 ms`, longest spike drops `-8.9 ms`, `>50 ms` hitches halve (`16 → 8`), HWRT structure memory drops `-92 MB`, and `0` HWRT losses occur across `77.61M` BLAS lookups with a spotless screenshot.
+
+---
+
+## Wave 5: CPU Formats, Audio DSP/APU, DirectStorage, Worker Affinity, HLE Hardening & Recording Threads (`feat/wave5-cpu-formats-hle-threads`)
+
+### What Changed
+
+1. **16-lane AVX2 BCPack decoder (`crates/victory-formats/src/bcpack.rs`, `bcpack/avx2.rs`):**
+   - Replaced the 8-lane memory-backed SIMD scheduler with a 16-lane register-resident AVX2+POPCNT schedule feeding directly into SSE4.1/SSSE3 `x86::blocks`; added 64B-aligned `ModelTable` for scalar; fixed the `over` final-position byte-stealing bug on short streams (with regression test `final_position_finished_lanes_do_not_steal_bytes`).
+   - Release microbenchmark (`bcpack_throughput`, 16,384 blocks on 7800X3D): BC1 `112.5 → 174.1 MB/s` (`+54.8%`), BC3 `119.0 → 201.2 MB/s` (`+69.1%`), BC4 `111.7 → 190.3 MB/s` (`+70.4%`), BC5 `114.6 → 199.5 MB/s` (`+74.1%`), BC6 `78.3 → 133.4 MB/s` (`+70.4%`), BC7 `77.6 → 138.4 MB/s` (`+78.4%`).
+2. **Unified texture layout & XG metadata (`crates/victory-formats/src/texture.rs`, `texture/resource.rs`, `crates/victory-hle/src/modules/xg.rs`, `crates/victory-gpu/src/resource.rs`):**
+   - Consolidated `Resource::pick`/`swizzle`/`planes` and `Texture::of`/`plane`/`report` (including bank rotation) into `victory-formats`, fixed plane-relative `element_offset` in `xg.rs`, and switched `victory-gpu/src/resource.rs` in lockstep.
+3. **Convolution DSP AVX2+FMA & zero-copy Opus APU (`crates/victory-hle/src/modules/{dsp/convolve.rs,dsp.rs,apu.rs}`):**
+   - Upgraded `convolve.rs` to mixed radix-4/radix-2 complex `Fft` + packed half-length `Rfft` (cached via `shared()` for title block sizes) + flat SoA `PartsData` + runtime-dispatched AVX2+FMA butterflies and 2-partition tiled MAC + sparse-partition skipping + Nyquist-bin recovery + null-output delay-line tail updates (`a_block_of_a_long_reverb_costs`: `0.028 ms` per 21.3 ms block for 103-partition reverb, 760× faster than real time). Fixed `XDspConnectWithMaximumStreamLimit` rejecting `max_channels == 0`.
+   - Upgraded `apu.rs` with zero-copy direct aligned Opus decode, exact-sized scratch fallback, monotonic non-reused `CONNECTIONS` handles, and RAII `Vec<u128>`/`Event` inside `Arc<Shared>`.
+4. **DirectStorage per-worker buffer reuse & COM `FileRef` hardening (`crates/victory-hle/src/modules/dstorage.rs`):**
+   - Added thread-local `SOURCE`/`PACKED`/`STAGING` reusable buffers (`CAP = 16 MiB`, matching `WC_BOUNCE`'s `16 MiB` retention cap after initial 4 MiB telemetry caught `1,961` allocations = `13.4 GB` / `2.97 s` averaging `6.83 MB`), COM `FileRef` `AddRef`/`Drop` guards across queued `Read`/`Job`s, and per-stage (`READ`/`ZLIB`/`BCPACK`/`LAND`) + `BatchStats` telemetry.
+5. **HLE concurrency & lifecycle hardening (`crates/victory-hle/src/modules/{xasync,xgamesave,xmem,xuser,xgameui,xstore,xnetworking,speech,xpackage}.rs`):**
+   - Replaced per-delayed-item thread spawns in `xasync` with a single `victory-xtaskqueue-timer` wheel, monotonic non-reused queue handles, `QueueLifecycle`/`block_cookie`/`ACTIVE` pinning, and safe cancellation.
+   - Hardened `xgamesave` blob readability validation, cleanup recovery, hard-link fallback, and widened `VTABLE` (`30 → 41`); widened runtime vtables across `xuser` (`35 → 47`), `xgameui` (`20 → 59`), `xstore` (`77 → 92`), `xnetworking` (`18 → 29`), `speech` (`22 → 30`), and `xpackage` (`40 → 50`).
+   - Added reservation tracking + `VirtualQueryEx` `allocation_len` and `unmap_released` on `VirtualFree(MEM_RELEASE)` in `xmem` (passing real allocation extents to `lazy::eager` and `title_memory_freed` instead of `0`), plus `n == 0` fast-path in `XMemMapPhysicalPagesScatter`.
+6. **Secondary-core background worker pinning (`crates/victory-gpu/src/{lib.rs,cores.rs}` and background worker call sites):**
+   - Added `victory_gpu::cores::pin_background_worker` using `SetThreadAffinityMask` (mapped to `sched_setaffinity` under Wine) to pin I/O, decompression, audio decode, cache persistence, and telemetry threads off primary V-Cache / P-cores on heterogeneous CPUs (`VICTORY_CORES=free` disables; no-op on uniform single-CCD CPUs like 7800X3D), and closed the `OpenThread` handle leak in `keep_on_fast_cores`.
+7. **Parallel command recording threads (`crates/victory-loader/src/{after,detour,x86_decode,replay,relocate,recording_threads,recording_threads_table,windows}.rs`, `crates/victory-hle/src/modules/placement.rs`):**
+   - Added `VICTORY_RECORDING_THREADS=auto|5|6|7|8` (with `VICTORY_RECORDING_ASYNC_COMPUTE=1` default) for retail 1.0.2.1 and updated `placement::SetThreadGroupAffinity` to drop out-of-range group-0 masks on uniform hosts.
+   - Tuned `default_threads_for_cpus` (`auto`) conservatively (`8` on `>= 24` logical CPUs, `6` on `20–23`, built-in `5` on `< 20`) based on the 8C/16T A/B below.
+
+### Offline & Wine Verification (`0` failures across all suites)
+
+- `victory-formats` (Linux release): **`86 / 86` passed (`0` failed)**.
+- `victory-loader` (Wine release): **`142 / 142` passed (`0` failed)** (including `after::*`, `x86_decode::*`, `relocate::*`, `recording_threads::*`).
+- `victory-hle` (Wine release): **`289 / 289` passed (`0` failed)** (including `xasync::*`, `xgamesave::*`, `xmem::*`, `dstorage::*`, `dsp::*`, `apu::*`, `xg::*`, `placement::*`).
+- `victory-gpu` (Wine release): **`636 / 636` passed (`0` failed)** (including `cores::*`).
+
+### Measured Runs (RX 7900 XT 20 GB / Ryzen 7 7800X3D 8C/16T, 2560×1440 FSR 4 Quality, BuildWatch 6-min RT `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Pre-run expectation `[inference]`:** AVX2 BCPack, DirectStorage buffer reuse, AVX2+FMA DSP/Opus, and 8 recording threads should cut CPU `preparing_ms` and background streaming overhead, improving 1%/0.1% lows and `>50 ms` hitches while keeping GPU-bound average FPS flat-to-slightly-up and `0` HWRT losses.
+
+| Metric | Wave 4 hybrid (`20261211-054045`, `t=5`) | Wave 5 4M cap (`20261211-062914`, `t=8`) | Wave 5 16M cap (`20261211-063939`, `t=8`) | **Wave 5 16M cap (`20261211-064729`, `t=5` default)** | Wave 5 default vs Wave 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raw avg FPS / **median ms** | 48.9 / 20.5 ms | 48.3 / 20.8 ms | 47.4 / 20.9 ms | **48.3 / 20.0 ms** | -0.6 raw / **-0.5 ms median** |
+| Draws-norm @ 6.5k (71w) | 21.02 ms (`47.58 fps`) | 21.25 ms (`47.07 fps`) | 21.34 ms (`46.86 fps`) | **21.15 ms (`47.28 fps`)** | +0.13 ms (within ±0.3 fps run noise) |
+| **1% / 0.1% low FPS** | 32.3 / 22.9 | 31.2 / 21.3 | 31.1 / 21.7 | **31.5 / 24.3** | -0.8 / **+1.4 FPS (all-time best 0.1%)** |
+| **Frames `>50 ms` / `>100 ms`** | `8 / 0` | `9 / 0` | `11 / 1` | **`1 / 0`** | **`-87.5%` hitches (`8 → 1`)** |
+| **`preparing_ms` / `heaps_wait`** | `4.18` / `2.17 ms` | `3.89` / `1.93 ms` | `4.09` / `2.02 ms` | **`3.88` / `1.82 ms`** | **`-7.2%` / `-16.1%`** |
+| `picked_textures` pass ms | `7.41 ms` | `7.63 ms` | `7.77 ms` | `7.50 ms` | +0.09 ms |
+| **`dstorage` `bcpack_workers`** | `0.138` | `0.099` | `0.099` | **`0.096`** | **`-30.4%` CPU decode load** |
+| **`dstorage` staging allocs (MB / ms)** | uncounted (`vec!` per req) | `1,961` (`13.4 GB`, `2,971 ms`) | `24` (`407 MB`, `113 ms`) | **`23` (`381 MB`, `119 ms`)** | **`-98.8%` allocs vs 4M cap** |
+| `BLAS prep` / `TLAS prep` | `6,364` / `6,799 ms` | `6,016` / `6,309 ms` | `6,422` / `6,442 ms` | **`6,188` / `6,655 ms`** | **`-2.8%` / `-2.1%`** |
+| Peak VRAM / Process RAM | `15.7` / `4.6 GB` | `15.6` / `4.6 GB` | `16.1` / `4.7 GB` | **`15.6` / `4.5 GB`** | **`-0.1 GB` / `-0.1 GB`** |
+| HWRT losses / Log errors | `0` / `0` | `0` / `0` | `0` / `0` | **`0` / `0`** | Clean |
+
+- **What the expectation got wrong (two empirical catches fixed before merge):**
+  1. **DirectStorage buffer cap:** `CAP = 4 MiB` missed GTA VI's `~6.83 MB` average asset chunks (`1,961` allocations = `13.4 GB` / `2,971 ms` in 5.5 min). Raising `CAP` to `16 MiB` collapsed allocations by **`-98.8%`** (`1,961 → 23`, `13.4 GB → 381 MB`, `2,971 → 119 ms`).
+  2. **Recording-thread `auto` threshold on 8C/16T:** Defaulting to `8` recording threads on `>= 16` logical CPUs placed recording workers onto `0xFF00` (SMT siblings of all 8 physical cores on the 7800X3D) and added `+0.5 GB` VRAM, consistently degrading `median_ms` (`20.0 → 20.8–20.9 ms`), `0.1%` low (`24.3 → 21.3–21.7`), and `>50 ms` hitches (`1 → 9–11`) across two runs. Raising the `auto` threshold to `>= 20` logical CPUs (`6` on 20–23, `8` on 24+, built-in `5` on `< 20`, with explicit `VICTORY_RECORDING_THREADS=6|7|8` override retained) delivered the cleanest frame pacing recorded so far: **`20.0 ms` median (`50.0 fps`), `24.3 fps` `0.1%` low, only `1` frame `>50 ms` in 5.5 minutes (`-87.5%`), `-30.4%` BCPack worker load, `-7.2%` `preparing_ms`, `-16.1%` `heaps_wait`, and `-0.1 GB` VRAM/RAM** with spotless visuals.
+
+---
+
+## Wave 6: Mouse Camera Polish, Native Ultrawide & Benchmark Route Hardening (`feat/wave6-ux-ultrawide-bench-tooling`)
+
+### What Changed (Conservative Audit & Selection)
+
+1. **Direct 1:1 mouse camera stale-delta cancellation & re-centre hold (`crates/victory-hle/src/mousehook.rs`):**
+   - Added `LastTurn` / `apply_look_delta` running *before* the idle `dx == 0 && dy == 0` early-out so retained `LookInputBlock` deltas (when the title skips clearing between ticks and multiplies `[+0x00, +0x04]` in place by `[+0x20]*[+0x30]`, `[+0x24]*[+0x34]`) are subtracted out cleanly, eliminating phantom camera drift and double-turn frames.
+   - Added a 2-second re-centre hold (`RECENTER_HOLD_US = 2_000_000`) refreshing `[+0x90]` after mouse motion pauses so on-foot running does not immediately snap the camera back.
+2. **Native ultrawide & custom aspect-ratio patching (`crates/victory-loader/src/{ultrawide.rs,resolution.rs,lib.rs}`, `apps/victory/src/run.rs`, `run.sh`, `README.md`, `run.conf.default`):**
+   - Ported all 118 build 1.0.2.1 ultrawide patches (`21:9`, `32:9`, `16:10`, FOV, 66 HUD layout sites, map cursor bounds, dedicated HUD depth buffer, 4K-proportion HUD scaling via `VICTORY_HUD_SCALE`) to Windows/Wine using `VirtualProtect` + `FlushInstructionCache` + near `VirtualAlloc`.
+   - Strictly opt-in via `VICTORY_ULTRAWIDE=1` (allowing custom even `<w>x<h>` in `VICTORY_OUTPUT`), mutually exclusive with `resolution::apply_asked`/`apply_output` and `pool_sizes::apply` (while keeping `apply_even_render_size`), and explicitly unset in standardized `run.sh` benchmark profiles so default 16:9 remains 100% untouched.
+3. **Benchmark route stability & fast-gate (`crates/victory-loader/src/bench_route.rs`):**
+   - Removed `PAUSE_CLOCK` from `fix_time_and_weather()` (known title hang trigger).
+   - Added a `.data` `FRAME_NUMBER` (`0xa94_37ac`) fast-gate in `tick()` so repeated `PLAYER_PED_ID` calls within the same frame short-circuit without invoking two SEH-guarded native queries.
+   - Filtered script-thread election by cached `token_for(VEHICLE_TASK)` eligibility so ineligible script threads are never elected.
+   - Preserved `bench_stats.txt` `low_1pct`/`low_01pct` formulas for continuity with `#1036` historical tracking (`panel.rs` F3 HUD and `tools/analyze.py` already compute true harmonic means of the slowest 1%/0.1% frames).
+4. **Conservatively deferred / skipped:**
+   - Full live Scaleform ABC prompt rewriter (~10k+ LOC), Wayland-specific wheel cursor, and `victory-probe`/`victory-profile` (~18k LOC Linux/ELF/eBPF-specific; `VICTORY_RT_STAMPS=1`, `VICTORY_CARD_SPANS=1`, `VICTORY_TIMELINE`, `tools/analyze.py`, and `MESA_VK_TRACE=rgp` already provide per-dispatch RT GPU profiling).
+
+### Verification & Measured Runs (RX 7900 XT 20 GB / 7800X3D)
+
+- **Unit tests (Wine release, `0` failures):** `victory-loader` **`146 / 146` passed** (including `ultrawide::*` and `bench_route::*` eligibility tests), `victory-hle` **`291 / 291` passed** (including `mousehook::*` stale-delta and re-centre hold tests).
+- **Live 21:9 ultrawide smoke test (`20261211-071151-nort-conf`, `play-wave6-ultrawide-smoke.log`, `VICTORY_ULTRAWIDE=1 VICTORY_OUTPUT=2560x1080 VICTORY_FSR=quality`):** all **`118` patches applied** (`aspect=2.3704, ui=5120x2160, hud_k=2.0`), exited `0`, `0` log errors, screenshot visually confirmed unstretched native 21:9 framing with crisp corner-aligned HUD (`58.7 FPS / 17.0 ms` at `6,119` draws).
+- **6-min BuildWatch 1440p FSR 4 Quality RT `downtown` (`20261211-071338-rt-buildwatch`, `play-wave6-rt-6m.log`, `samples-20261211-071340.csv`, go `2026-12-11T06:14:19`, `BENCH_NO_RESTART=1`):**
+  - Pre-run expectation `[inference]`: parity with Wave 5 (`48.3` raw / `21.15 ms` norm@6.5k) with clean route completion and zero 16:9 side effects.
+  - Result: **`50.4 FPS` raw avg** (`16,640` frames, `6,093` mean draws, **`20.88 ms` norm@6.5k / `47.89 FPS`** — `-0.27 ms` vs Wave 5 / `-0.14 ms` vs Wave 4), **`19.4 ms` median**, **`32.6 / 24.0` 1%/0.1% lows**, `p99 = 30.7 ms`, `>50 / >100 ms = 8 / 0`, `card busy 99.6%` (`sysfs gpu_busy 98.1%`, `2,747 MHz`, `198.0 W`), `15.6 GB` VRAM, `4.5 GB` RAM, `23` `dstorage` staging allocs, `0` HWRT losses, `0` errors, clean lap completion (`lap 1 at 320 s`).
+
+### Post-Stages 1–6 Full Baseline Summary (`unstable` `42e30460`, RX 7900 XT 20 GB / 7800X3D, 2560×1440 FSR 4 Quality, 6-min `downtown`)
+
+| Mode | Run Dir | Raw Avg FPS | Draws-Norm @ 6.5k | Median ms | 1% / 0.1% Low | p99 / Longest ms | `>50` / `>100 ms` | `prep` / `gpu_wait` | `gpu_busy` / `sclk` | Peak VRAM / RAM | Errors / HWRT Lost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RT On (HWRT)** | `20261211-071338-rt-buildwatch` | **50.4** (`16,640` f) | **20.88 ms** (`47.89 fps`) @ 6,093 dr | **19.4** | **32.6 / 24.0** | `30.7 / 74.1` | `8 / 0` | `3.99 / 6.85 ms` | `98.1%` / `2,747 MHz` | `15.6 / 4.5 GB` | `0` / `0` |
+| **RT Off (`nort`)** | `20261211-072222-nort-buildwatch` | **51.3** (`16,945` f) | **20.07 ms** (`49.81 fps`) @ 6,283 dr | **19.3** | **32.9 / 21.3** | `30.4 / 101.4` | `12 / 1` | `3.28 / 6.53 ms` | `98.1%` / `2,698 MHz` | `16.1 / 4.6 GB` | `0` / N/A |
+
+- **Key architectural takeaway going into the 60 FPS RT push:** Both RT On and RT Off are **98.1% GPU-busy** (`99.0%` median) with `6.5–6.9 ms` `gpu_wait_ms` and only **`0.81 ms`** separating RT On (`20.88 ms`) from RT Off (`20.07 ms`) at 6.5k draws. Reaching 60 FPS RT (`16.67 ms`) requires GPU-side shader, barrier, descriptor/indirect, or rendering-pipeline efficiency gains rather than CPU-only changes.
+
+---
+
+## Community Performance PR Triage (Opened Dec 9–11, 2026)
+
+### Batch A: CPU, Streaming & Lower-End Hardware PRs (`#1009`, `#1008`, `#1007`, `#1039`, `#941`) — Merged
+
+- **Taken (cherry-picked with `-x` onto `feat/pr-batch-cpu-lowend`):**
+  - **PR `#1009`** (`e28ff80e`, `92daf5f1`): replaces `O(N^2)` alias scans in `inplace.rs` / `um/demand.rs` with small-`Vec`(≤16)-or-`HashSet` hybrids, uses stack-backed `LockedPages::Inline([u64; 64], usize)` in `um/lazy.rs`, adds zero-alloc fast paths in `um::forget`, skips no-op `watch::open`, TLS-caches `xmem::lift_thread`, hoists/drains `ops` in `xmem::plan_aliases`/`bind::apply` (updated Stage 5.7's `unmap_released` to pass `&mut ops`).
+  - **PR `#1008`** (`5e61647b`, `2c6f7a23`): sleeps `victory-submit` to the exact direct FrameGen idle deadline instead of 1 ms polling (`-98.9%` spurious idle wakeups when direct FG is enabled).
+  - **PR `#1007`** (`68f76eaf`, refined in `7993dd4`): stops UM GTT eviction storms on 16 GiB RAM hosts (`96%` GTT pressure threshold, scoped to `shared_budget <= 10 GiB` so 32+ GiB HWRT hosts retain their 80% / ~3 GiB `-ENOMEM` headroom and `shared_memory_pressure_tightens_ram_idle_and_flags_gtt` stays green under Wine), gates `Fate::WaitedOut` eviction behind `!open`, and hoists `TSHARP_SYNC.read()` across `records::process_runs` sub-runs.
+  - **PR `#1039`** (`b81b0860`): zero-alloc singleton fast paths in `host::joinable()` and `Job::take_along()`.
+  - **PR `#941`** (`2820e7b3`, `92e23ad1`, test adjusted for Stage 5.2 `SW_64KB_Z_X` `block=1` rule): opt-in zero-alloc AVX2 64 KiB BCn detiling (`VICTORY_DETILE_AVX2=1`). Release microbenchmark on 7800X3D (`detile_64kb_bcn_benchmark`): `2048×2048 BC1` `SW_64KB_R_X` `6,842 → 44,681 MB/s` (**`6.53×`**), `2048×2048 BC7` `SW_64KB_S_X` `6,415 → 37,582 MB/s` (**`5.86×`**), `4096×4096 BC7` `SW_64KB_S_X` `6,443 → 36,565 MB/s` (**`5.68×`**), `SW_64KB_R_X` `12,438 → 52,696 MB/s` (**`4.24×`**).
+- **Skipped (audited against `unstable`):**
+  - **PR `#933`**: already merged identically at `f618e7ce`.
+  - **PR `#1040`**: conflicts with and is superseded by Wave 5.1's 16-lane register-resident AVX2 BCPack (`174 MB/s` BC1 / `138 MB/s` BC7 vs `#1040`'s 8-lane gather path).
+  - **PR `#971`** (Draft): author-held draft after failed qualification, largely superseded by `0540cc27`, and `c.1 != 0` skips the fast path whenever any placed texture is idle.
+- **Verification (`0` failures across all suites):** `victory-formats` `88/88`, `victory-hle` `291/291`, `victory-gpu` `642/642`, live RX 7900 XT UM card test `1/1` (`24.01 s`).
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-074622-rt-buildwatch`, `play-pr-cpu-batch-rt-6m.log`, `samples-20261211-074623.csv`, go `2026-12-11T06:47:03`, `BENCH_NO_RESTART=1`):**
+  - **`preparing_ms` dropped to an all-time low `3.77 ms`** (`3.99 → 3.77 ms`, **`-5.5%`**), `gpu_wait_ms` rose `6.85 → 7.70 ms`, heavy exterior buckets improved (`6–8k: 44.9 → 45.4 FPS`, `8–10k: 40.6 → 40.7 FPS`, `worst-10% window: 39.3 → 39.5 FPS`), raw `47.8 FPS` at `6,680` draws (`21.25 ms` norm@6.5k vs Wave 5's `21.15 ms` at `6,567` draws — flat within noise on GPU-bound 7900 XT), `0` HWRT losses, `0` errors, spotless screenshot. Merged to `unstable` so `#1036` validates lower-end i5-10400 gains.
+
+### `#1036` Run #8 HWRT GPU Compute Decode Bounds Fix (`ee102458`)
+
+- **Symptom:** `#1036` Run #8 (`4e8e53c`, RX 9060 XT 1080p RT) hit a 2nd consecutive post-Wave-4 GPUVM fault (`0x802594a4d000`) alongside `288` unreadable-header meshlet warnings (`nort` was 8/8 crash-free with all-time tail-latency records: `11.7` 1% low, `9.0` 0.1% low, `p99 85.7 ms`, `>100 ms` halved `42 → 21`).
+- **Root cause & fix (`crates/victory-gpu/src/hwrt.rs`):** `decode_meshlet_ib` previously dispatched on a raw root SRV without validating the 8-byte header, without calling `sh.refresh()`, checking only `sh.left(ib) >= tris * 4 + 12`, and with no shader-side bounds checks on `g_src.Load`; `q24_gpu` also omitted `sh.left(hdr_va) >= total`. Fixed by validating the 8-byte header via `read_title`, checking `left >= min_bytes`, refreshing the shadow span, packing `src_bytes` into `mode` (`0x7FFF_FFFC`, `flip_winding` in bit 31), bounds-checking every `g_src.Load` in `decode_meshlet_ib` (`meshlet_vi` word mask `0xFFFFFFFCu`), and checking `sh.left(hdr_va) >= total` in `q24_gpu`. Verified with live RX 7900 XT Wine GPU tests (`5/5` `decode_` tests passing).
+
+### Batch B: PR `#940` Opt-in Hardware VRS (`feat/pr-940-vrs`) — Merged
+
+- **Taken (cherry-picked `-x` `a2fb02e2`, `610245ea`, hardened in `75b1089`):**
+  - Wires opt-in dynamic Tier 1/Tier 2 hardware Variable Rate Shading (`VICTORY_VRS=off|native|blended|opaque_1x2|opaque_2x1|force_opaque_2x2|...`, default `off`, zero shader-cache impact) via `ID3D12GraphicsCommandList5::RSSetShadingRate` without flushing held barriers, enforcing `1×1 + [PASSTHROUGH, PASSTHROUGH]` on UI, MSAA, quad-mask, depth-only, integer RTV, screen-pass, discard, oMask, UAV-store, sample/pull-barycentric, and POPS pixel shaders.
+  - **Audit hardening applied before merge (`75b1089`):** queried `D3D12_FEATURE_D3D12_OPTIONS6::VariableShadingRateTier` once (disabling on Tier 0 and passing `NULL` combiners with normalized tracker deduplication on Tier 1 per D3D12 spec), moved per-draw `VRS_STATS` increments into thread-local accumulators flushed every `1024` draws (eliminating cross-core atomic contention across recording threads), skipped `HW_REG_POPS_PACKER` GFX10 ISA decode in `pipeline::translate` when `VICTORY_VRS=off` (and short-circuited header/UAV checks first when active), widened the 4K UI guard to `w >= 3840 && h == 2160` for ultrawide UI targets, and fixed the launcher catalog label for `blended` (`1×2 → 2×2`).
+- **Offline & Wine verification (`0` failures):** `launcher/tests` **`111 / 111` passed**, `victory-gpu` Wine tests **`651 / 651` passed (`0` failed)**.
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-080822-rt-buildwatch`, `play-pr-940-vrs-native-rt-6m.log`, `samples-20261211-080823.csv`, `VICTORY_VRS=native`, `BENCH_NO_RESTART=1`):**
+  - **Pre-run expectation `[inference]`:** If the title issues coarse shading rates on Series X `downtown`, `VICTORY_VRS=native` should cut GPU fragment time (`-0.3` to `-1.5 ms`) with zero visual or CPU regression.
+  - **Measured result:** Reported `vrs_tier=2`; `VICTORY_VRS draw stats` showed **`1x1_unsafe=90,788,477`**, **`1x1_clean=24,235,395`**, **`1x2_or_2x1=0`**, **`2x2_native=0`** across `115M` draws — the title did not issue non-`1×1` native `RSSetShadingRate` calls on Series X sunny `downtown` (unlike Series S / storm passes). Performance matched PR Batch A cleanly (`norm@6.5k = 21.13 ms / 47.32 FPS` vs `21.21 ms / 47.14 FPS` at `6,701` vs `6,708` draws; raw `47.2 FPS`, `31.1 / 22.1` lows, `median 20.8 ms`, `>50 / >100 ms = 9 / 0`, `6–8k: 45.3`, `8–10k: 42.3`, `worst-10%: 40.5`, `prep 3.97 ms`, `16.1 GB` VRAM, `0` errors, `0` HWRT losses, spotless screenshot).
+  - **Verdict:** Merged to `unstable` — zero overhead when `off` (default), clean parity in `native`, and provides opt-in fragment-bound shading-rate relief (`native` / `opaque_1x2` / `blended`) targeted at lower-end GPUs (`RX 7600M XT` / `Series S` / storm passes).
+
+---
+
+## 60 FPS RT Push (`perf/rt-60fps-push`, RX 7900 XT 20 GB, 2560×1440 FSR 4 Q, RT On)
+
+### Pre-Stage GPU Scope & ISA Diagnosis (`play-diag-profile-rt-2m.log`, `tiles-rt-baseline.txt`, `isa_probe.exe`)
+- **2-min `diag` GPU breakdown (`VICTORY_CARD_SPANS=1`, `VICTORY_RT_STAMPS=1`, `VICTORY_PORT_TIMES=1`, `VICTORY_PASS_SAMPLE=1`, `VICTORY_CARD_TILES`, 136 sampled frames):**
+  - `game: compute` `7.68–8.34 ms` (`~2,000` dispatches/f; HWRT RayQuery only `0.70–1.10 ms`), `game: mesh` `5.76–7.20 ms` (`4.8–8.0k` draws/f), `game: draw` `1.69–1.79 ms`, `port: external upscale` (FSR 4.1.2 WMMA) `1.13–1.18 ms`, `port: named buffer barrier` `0.67–0.84 ms` (`661`/f), `port: clamp pass` `0.60–0.68 ms` (`125`/f), `hardware RT: BLAS+TLAS` `0.47–0.56 ms`, `port: named barrier` + `prelude after` + `joint` `0.29 ms`, `uploads/copies/depth-twin` `0.27 ms`.
+  - **Submission idle audit:** `vkd3d-proton` used a binary `serializing_semaphore` on RADV GFX queues (`~16–20 µs × 6.36/f = 0.10–0.13 ms/f` `drm_sched` EOP-IRQ bubble + `initial_full_flush_preamble_cs`) and split same-queue `transition_cmd` texture-init CBs behind a separate `transition_semaphore` submit (`250–2,434 µs` bursts).
+  - **Async compute queue audit:** Title's 4 compute queues (`<= 2.7 ms/f` total) ping-pong `~25×/f` with the direct queue via `WaitRegMem`/`WriteBufferImmediate`, directly fighting `VICTORY_CROSS_QUEUE_JOIN`'s `-3.2 ms` win; deferred as unfavorable risk/reward.
+  - **Hot-shader ISA & ACO census (`isa_probe.exe` on top 60 hot shaders):**
+    - `v_fma_mix_f32` (`1,782` insts) already folds cleanly in ACO; scalar/packed `v_*_f16` is rare (`83` insts).
+    - **Major untapped GFX11 PS Wave32 VOPD opportunity:** 6 of the top 12 hottest pixel shaders (`19acd330`, `2af15279`, `b3756505`, `4cde9067`, `c5d4ff74`, `1cd9bc63`) are forced to Wave64 (`VOPD = 0`, `VGPRs = 72–144`, `Spilled SGPRs = 16–118`). Under Wave32, they unlock **`328–481` dual-issue `VOPD` pairs**, drop VALU **`-14.5%` to `-21.0%`**, eliminate SGPR spills (`16–19 → 0`, `118 → 13`), and double wave occupancy (`5–6 → 10–12`), whereas low-VGPR PS (`<= 48v`) stay better on Wave64.
+    - Additional compiler wins: strictly bounded `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP` descriptor speculation/LICM (recovering `~0.28–0.35 ms` lost in `d7aa251`), `RADV.alu` `v_cvt_pkrtz_f16_f32` (`112` insts in 16/60 hot shaders / all hot PS) + `umul24/imul24_relaxed` (`983` insts), `root_view` entry hoisting, `NanGuard::FloatStore`, `DOM_LOADS`, and preheader-clamped SGPR loops.
+
+### Stage 1: vkd3d-proton In-Ring RADV Barrier CB & Same-Queue `transition_cmd` Folding (`c55bdfa`, zero shader rewarm)
+- **What changed (`patches/vkd3d.patch` -> `deps/vkd3d/libs/vkd3d/command.c`):**
+  1. Created a reusable `SIMULTANEOUS_USE_BIT` in-ring `barrier_command_buffer` (`ALL_COMMANDS`, `MEMORY_WRITE -> MEMORY_READ`, no `HOST_BIT`, opt-out `VICTORY_VKD3D_INRING_BARRIER=0`) on RADV graphics queues instead of binary `serializing_semaphore`, eliminating `6.36×/f` `drm_sched` EOP-IRQ round-trips and `initial_full_flush_preamble_cs`.
+  2. Folded non-fallback same-queue `transition_cmd` image-init / query-heap-init CBs straight into the first `VkSubmitInfo2` (populating explicit `ALL_COMMANDS` stage/access masks on `pool->barriers` and signaling `transition_semaphore` on that same submit), eliminating the separate submit + `transition_semaphore` wait on texture-streaming bursts.
+- **Offline verification:** Rebuilt `vkd3d` cleanly; `victory-gpu` Wine tests **`651 / 651` passed (`0` failed)**.
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-084808-rt-buildwatch`, `play-60fps-stage1-vkd3d-rt-6m.log`, `samples-20261211-084809.csv`, `BENCH_NO_RESTART=1`):**
+  - **Pre-run expectation `[inference]`:** `-0.15` to `-0.35 ms` norm@6.5k and tighter streaming lows.
+  - **Measured vs prior 6.7k runs (`e1e06f7` / `75b1089`):**
+
+| Metric (6-min BuildWatch 1440p RT `downtown`, 330 s) | PR Batch A (`e1e06f7`) | PR `#940` (`75b1089`) | **Stage 1 vkd3d (`c55bdfa`)** | Delta vs prior 6.7k |
+| --- | ---: | ---: | ---: | ---: |
+| Mean draws / frame | `6,708` | `6,701` | **`6,710`** | Matched |
+| **Raw Avg FPS** | `47.8` | `47.2` | **`48.1 FPS`** (`15,883` f) | **`+0.3` to `+0.9 FPS`** |
+| **Draws-Norm @ 6.5k** | `21.21 ms` (`47.14`) | `21.13 ms` (`47.32`) | **`21.09 ms` (`47.41 FPS`)** | **`-0.12 ms` vs Batch A** |
+| **6–8k / 10–12k draw buckets** | `45.4 / —` | `45.3 / 38.4` | **`46.6 / 39.8 FPS` 🏆** | **`+1.2–1.3 / +1.4 FPS`** |
+| **Median / p90 / p95 / p99 ms** | `20.8 / 25.8 / 27.4 / 31.8` | `20.8 / 25.7 / 27.2 / 32.2` | **`20.5 / 25.0 / 26.5 / 30.9 ms`** | **`-0.3 / -0.7 / -0.7 / -1.3 ms`** |
+| **1% / 0.1% Low FPS** | `31.4 / 23.5` | `31.1 / 22.1` | **`32.4 / 24.5 FPS` 🏆** | **`+1.0–1.3 / +1.0–2.4 FPS`** |
+| **Lowest 1 s / Highest 1 s** | `31.2 / 79.4` | `30.6 / 69.9` | **`34.2 / 85.7 FPS` 🏆** | **`+3.0–3.6 FPS` lowest 1 s** |
+| **Frames `>50 ms` / `preparing_ms`** | `9 / 3.77 ms` | `9 / 3.97 ms` | **`5 / 3.75 ms`** | **`-44%` hitches / all-time low prep** |
+| Peak VRAM / Errors / HWRT Losses | `15.7 GB / 0 / 0` | `16.1 GB / 0 / 0` | **`15.7 GB / 0 / 0`** | Spotless screenshot |
+
+  - **Side catch fixed immediately:** Log inspection caught `ee102458` using `sh.left(ib)` instead of `sh.reach(ib)` on loose 4 MiB UM windows (`162,084` clamped meshlet triangles vs `0` prior); switched both `decode_meshlet_ib` and `q24_gpu` in `crates/victory-gpu/src/hwrt.rs` to `sh.reach(...)` (exact contiguous mapped UM reach). Confirmed in `#1036` Run #10 (`1835354`, RDNA 4 / i5-10400): `0` OOB triangles (`142,326 → 0`), `0` errors (`349 → 0`), `0` HWRT losses across `31.68M` BLAS lookups, and all-time watcher RT lows/tail records (`11.1` 1% low `+1.0`, `8.8` 0.1% low `+0.8`, `p99 90.0 ms -9.3 ms`, `>100 ms` `-56%`, `OLS@6.5k -2.81 ms`).
+  - **Verdict:** Clear win across avg, heavy draw buckets (`+1.2–1.4 FPS`), median/p90/p95/p99, 1%/0.1% lows (`24.5 FPS` record), and `>50 ms` hitches (`-44%`). Merged to `unstable`.
+
+### Stage 2: Selective GFX11+ PS Wave32, Strictly Bounded `preclamped_heap_bounds` SMEM Speculation/LICM, Extra `RADV.alu` Bridges & `victory-shader` Cleanups (`56d940f7`)
+- **What changed (`FORK_TRANSLATOR_REVISION = 19`, `RADV_BUILD_ID = f48b5c0d2a13e9765f0b42d8c9e5137a02f6b9d4 / 01b6833579ba5891`):**
+  1. **Selective GFX11+ PS Wave32 (`patches/mesa.patch` -> `radv_shader.{h,c}`, `radv_cmd_buffer.c`, `radv_pipeline_graphics.c`):** Snapshots the pre-link last-VGT stage and retries native Wave32 compilation from SPIR-V (`RADV_REQUIRED_WAVE32`, propagating `radv_ps_epilog_key.wave32` into PS epilog compilation) whenever a GFX11+ Wave64 pixel shader has `scratch > 0 || spilled_vgprs > 0 || spilled_sgprs >= 16 || num_vgprs >= 84`, verifies full PS varying/input ABI parity, and keeps Wave32 when it reduces scratch, drops `>= 16` spilled SGPRs, or keeps `w32_vgprs <= w64_vgprs + 12` on `>= 96`-VGPR PS (opt-out `RADV_SELECTIVE_PS_W32=0`). Low/medium-VGPR PS (`<= 60` VGPRs) stay Wave64 for maximum 32-subgroup occupancy.
+  2. **Strictly bounded `preclamped_heap_bounds` SMEM descriptor speculation & LICM (`crates/victory-gpu/src/{descriptor,pipeline}/host.rs`, `patches/vkd3d.patch`, `patches/vkd3d.dxil-spirv.patch`, `patches/mesa.patch`):** Passes `[1, res_slots, smp_slots]` on `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP` (mixed into vkd3d's `pso_compatibility_hash`), scales by live device descriptor increments in vkd3d, emits `NonSemantic.dxil-spirv.quirks` opcode `100` (`<res_bytes, smp_bytes>`) only on preclamped title pipelines when `!DESCRIPTOR_HEAP_ROBUSTNESS`, and proves exact `uint64_t` overflow-checked descriptor offsets in `radv_nir_lower_descriptors.c` (including `bcsel(ult(isub/iadd(x, base), span), x, null)` range clamps) so `ACCESS_CAN_SPECULATE` + SMEM LICM in `radv_pipeline.c` apply only when `max_off + size * 4 <= heap_bound` (`0` speculative loads on FSR 4 / FrameGen / internal shaders).
+  3. **Extra `RADV.alu` ISA bridges (`crates/victory-shader/src/emit/`, `patches/vkd3d.dxil-spirv.patch`, `patches/mesa.patch`):** Extended `RADV.alu` to `ALU_EXTRA = 16` (`0x56414C0B..0x56414C10` -> ops `11..16`: `pack_half_2x16_rtz_split` / `v_cvt_pkrtz_f16_f32`, `umul24`, `imul24`, `byte_perm_amd`, `shfr`, `alignbyte_amd`), enabled `has_umul24 = !use_llvm` in `ac_nir.c`, guarded `nir_opt_algebraic.py`'s `imul24` power-of-2 fold with `options->has_imul24`, and added `uses_ub = 0x3` in ACO's `nir_op_umul24` lowering (enabling `v_mad_u32_u24` fusion).
+  4. **`victory-shader` emitter & bitcode optimizations (`crates/victory-shader/src/emit/`):** Entry-hoisted `root_view`, narrowed `NanGuard` for `d16 Color16` stores, enabled `DOM_LOADS` by default (`OptFlags::DEFAULT = ALL` with `is_lane_local_pure_call`), and added static unsigned upper-bound SGPR loop proofs in `counted.rs`.
+- **Offline, ISA & silicon verification (`0` failures across all suites):**
+  - `victory-shader` (`324/324` unit + **`461/461` live-silicon host tests**, including `49/49` `valu_tests`), `victory-gpu` (**`651/651` Wine tests** + **`1/1` RX 7900 XT UM card test**).
+  - `./run.sh shaders`: `25,694` translated (`0` new failures, `115 s`); `./run.sh warm`: `6,160/6,160` early pipelines (`76 s`, `0` refused/hung).
+  - `isa_probe.exe` on the 17-shader hot corpus: all 6 heavy PS switched cleanly to Wave32 (`19acd330`: `SpS 99→13`, `Inst 6,846→6,223`, `VALU 2,567→1,986 -22.6%`, `389 VOPD`; `2af15279`: `SpS 118→10`, `Inst 7,106→6,333`, `VALU 2,889→2,223 -23.1%`, `437 VOPD`; `1cd9bc63`: `Inst 4,758→4,015`, `VALU 2,924→2,444 -16.4%`, `455 VOPD`; `4cde9067`: `SpS 17→0`, `Inst 5,306→4,560`, `VALU 2,720→2,288 -15.9%`, `365 VOPD`; `b3756505`: `SpS 0`, `331 VOPD`; `c5d4ff74`: `SpS 0`, `369 VOPD`), while all 6 small/medium PS (`<= 60` VGPRs) remained Wave64 (`24–32` subgroups/SIMD) and `a5dcdb5a` CS proved `max_byte 285,082,016 <= 285,212,672` (`TSHARP_TOTAL_SLOTS * 32`).
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-095122-rt-buildwatch`, `play-60fps-stage2-rt-6m.log`, `samples-20261211-095123.csv`, go `2026-12-11T08:52:04` full / `08:52:35` skip-30s, `BENCH_NO_RESTART=1`):**
+  - **Pre-run expectation `[inference]`:** `-0.8` to `-1.8 ms` draws-normalized frame time (`+1.8` to `+4.0 FPS`) from halving heavy PS VALU/spills via Wave32 VOPD plus bounded SMEM descriptor speculation/LICM and native `v_cvt_pkrtz`/`u24`/`perm` ISA lowering, with `0` HWRT losses, `0` clamped triangles, and spotless visuals.
+  - **Measured vs Stage 1 (`c55bdfa`, `20261211-084808-rt-buildwatch`, skip-30s `07:49:20` / full `07:48:49`):**
+
+| Metric (6-min BuildWatch 1440p RT `downtown`, 330 s) | Stage 1 vkd3d (`c55bdfa`) | **Stage 2 Shader/RADV (`56d940f7`)** | Delta |
+| --- | ---: | ---: | ---: |
+| Mean draws / frame (skip-30s 65w) | `6,580` | **`6,769`** | `+189` heavier load |
+| **Raw Avg FPS** | `48.1` (`15,883` f) | **`48.2 FPS`** (`15,890` f) | **`+0.1 FPS`** (despite `+189` draws/f) |
+| **OLS Frame Time @ 6.5k (skip-30s 65w)** | `21.07 ms` (`47.47 FPS`) | **`20.93 ms` (`47.78 FPS`) 🏆** | **`-0.14 ms` (`+0.31 FPS`)** |
+| **OLS Frame Time @ 6.5k (full 71w)** | `20.99 ms` (`47.64 FPS`) | **`20.90 ms` (`47.84 FPS`) 🏆** | **`-0.09 ms` (`+0.20 FPS`)** |
+| **OLS Draw Slope** | `1.39` (65w) / `1.41 ms/1k` (71w) | **`1.34 ms/1k`** (both) | **`-3.6%` to `-5.0%`** |
+| **Draw Buckets (skip-30s): `4–6k` / `6–8k` / `8–10k` / `10–12k`** | `51.9 / 47.0 / 40.7 / 37.8` | **`53.6 / 46.7 / 42.3 / 38.3 FPS`** | **`+1.7 / -0.3 / +1.6 / +0.5 FPS`** |
+| **Median / p90 / p95 / p99 ms** | `20.5 / 25.0 / 26.5 / 30.9` | **`20.5 / 25.2 / 26.7 / 30.8 ms`** | `0.0 / +0.2 / +0.2 / -0.1 ms` |
+| **1% / 0.1% Low FPS** | `32.4 / 24.5` | **`32.5 / 23.0 FPS`** | **`+0.1` / `-1.5`** (still `>22.8` Batch A) |
+| **Frames `>50 ms` / `>100 ms` / Longest** | `5 / 0 / 94.7 ms` | `8 / 0 / 98.1 ms` | `+3 / 0 / +3.4 ms` |
+| **`preparing_ms` / `copy_ms` / `gpu_wait_ms` (65w)** | `3.88 / 0.66 / 7.51 ms` | `3.89 / 0.63 / 7.59 ms` | Flat |
+| **GPU Busy / Mem Busy / Power / SCLK (65w)** | `98.1% / 11.4% / 191.7 W / 2,741 MHz` | `98.2% / 11.6% / 196.4 W / 2,724 MHz` | **`+4.7 W` higher CU execution density** |
+| Peak VRAM / Steady End / RAM | `15.7 / 15.3 / 4.6 GB` | `15.9 / 15.5 / 4.7 GB` | `+0.2 / +0.2 / +0.1 GB` |
+| HWRT Clamped Tris / HWRT Losses / Log Errors | `162,084` (pre-`dee1aab`) / `0` / `0` | **`0` / `0` / `0`** (`78.5M` instances) | **100% clean, spotless screenshot** |
+
+  - **What the expectation got wrong (critical hardware-floor finding):** Cutting `-16%` to `-23%` VALU, `-623` to `-787` instructions, and `87–100%` of SGPR spills while unlocking `331–455` dual-issue VOPD pairs across all 6 heaviest PS — plus bounded SMEM descriptor speculation/LICM and native `v_cvt_pkrtz`/`u24`/`perm` ISA lowering — moved OLS@6.5k by **`-0.14 ms` (`+0.31 FPS`, draw slope `-5%`)** rather than `-0.8..1.8 ms`, even as sustained board power rose `+4.7 W` (`191.7 → 196.4 W`) at `98.2%` `gpu_busy` and `11.6%` `mem_busy`. At 1706×960 internal render resolution (1440p FSR 4 Quality) on an 84-CU RX 7900 XT, shader throughput is largely hidden behind memory-latency stalls, dispatch/wave-tail drains, and barrier serialization across `~2,000` compute dispatches + `~6,700` draws per frame rather than pure PS VALU throughput.
+  - **Verdict:** New all-time draws-normalized record (`20.93 ms` / `47.78 FPS` skip-30s, `20.90 ms` / `47.84 FPS` full 71w, `48.2` raw despite `+189` draws/f, `+1.6–1.7 FPS` in `4–6k`/`8–10k` buckets, `32.5` 1% low, `0` errors, `0` HWRT losses, `0` clamped triangles, spotless visuals). Keep and merge to `unstable`.
+
+### Stage 3 (Reverted — `docs/tried/rt-60fps-stage3-cmdstream-prefetch-hwrt.patch`): Zero-Rewarm GFX11 Indirect Prefetch, UCONFIG/`SET_BASE` Dedup, Drirc Image Flags & HWRT/Copy Barriers
+- **What was tested:**
+  1. **RADV (`radv_cmd_buffer.{c,h}`, `RADV_BUILD_ID` unchanged):** skipped CP DMA shader prefetch through L2 on indirect compute dispatches (`info->indirect_va != 0`, targeting `~663/f` empty `CS_RaytracingResolve*` bins), deduplicated untracked GFX11 `UCONFIG`/mesh SH writes (`GE_PC_ALLOC`, `VGT_GS_OUT_PRIM_TYPE`, `VGT_PRIMITIVE_TYPE`, `SPI_SHADER_PGM_RSRC3_GS`, `SPI_SHADER_GS_MESHLET_DIM/EXP_ALLOC`), deduplicated GFX `PKT3_SET_BASE` via native 32-bit `data_offset` on indirect mesh/draw packets, and skipped `radv_meta_begin`/`radv_meta_end` on zero-image `vkCmdPipelineBarrier2`.
+  2. **vkd3d (`command.c`):** mapped `EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO` to `AS_BUILD | COMPUTE_SHADER | COPY` instead of `ALL_COMMANDS_BIT`.
+  3. **`victory-gpu` (`hwrt.rs`, `host/place.rs`, `draw.rs`):** dropped `BUILD_RTAS`/`EMIT_POSTBUILD` from `SyncAfter` on post-TLAS, post-copy, and final-wave non-compacting post-BLAS barriers (avoiding `PFP_SYNC_ME`), removed LDS + workgroup barriers from `REMAP_HLSL` and `copy_vb`/`decode_quant24` with bit-identical counters, gated `COPY_DEST` in HWRT pre-barriers on `COPIES`, switched `place_copy` compute pass to `ran_buf_only(COMPUTE)` + no-op pre-barrier skip, and gated `BY_COMPUTE_WRITE` clamp batch splits on `Translated::stores`.
+  4. **Stage 3a only (`run.sh`):** also tested `radv_force_exclusive_image=true` and `radv_prefer_2d_swizzle_for_3d_storage=true`; Stage 3b dropped both drirc flags.
+- **Offline verification:** `victory-gpu` **`651/651` Wine tests passed** + **`1/1` live RX 7900 XT UM card test passed**.
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`BENCH_NO_RESTART=1`, `0` errors, `0` HWRT losses, `0` clamped tris, spotless screenshots):**
+  - **Pre-run expectation `[inference]`:** `-0.4` to `-1.1 ms` OLS@6.5k (`20.93 → 19.8–20.5 ms`).
+
+| Metric (6-min BuildWatch 1440p RT `downtown`, 330 s) | Stage 2 (`56d940f7`) | Stage 3a +drirc (`87d5145c`) | Stage 3b no-drirc (`b08ec7f9`) | Stage 3b vs Stage 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Run Dir | `20261211-095122-rt-buildwatch` | `20261211-103847-rt-buildwatch` | `20261211-104721-rt-buildwatch` | — |
+| Mean draws / frame (skip-30s 65w) | `6,769` | `6,490` | `6,481` | `-288` lighter spawn |
+| Raw Avg FPS (frames) | `48.2` (`15,890`) | `48.2` (`15,910`) | `49.3` (`16,268`) | `+1.1` raw (draw shift) |
+| **OLS Frame Time @ 6.5k (skip-30s 65w)** | **`20.93 ms` (`47.78 FPS`)** | `21.12 ms` (`47.35 FPS`) | `21.02 ms` (`47.56 FPS`) | **`+0.09 ms` (flat/worse)** |
+| **OLS Frame Time @ 6.5k (full 71w)** | **`20.90 ms` (`47.84 FPS`)** | `21.09 ms` (`47.41 FPS`) | `21.00 ms` (`47.62 FPS`) | **`+0.10 ms` (flat/worse)** |
+| OLS Draw Slope (65w / 71w) | **`1.34 / 1.34 ms/1k`** | `1.52 / 1.51 ms/1k` | `1.39 / 1.38 ms/1k` | `+0.05 ms/1k` |
+| Draw Buckets (`4–6k / 6–8k / 8–10k / 10–12k`) | `53.6 / 46.7 / 42.3 / 38.3` | `53.1 / 45.9 / 40.7 / 36.0` | `52.6 / 46.0 / 42.6 / 37.6` | `-1.0 / -0.7 / +0.3 / -0.7` |
+| Median / 1% / 0.1% Low | `20.5 ms` / **`32.5`** / `23.0` | `20.6 ms` / `32.3` / `22.3` | `20.4 ms` / `32.1` / `23.4` | `-0.1 ms` / `-0.4` / `+0.4` |
+| Lowest 1 s / Longest / `>50 ms` | `33.2 / 98.1 ms / 8` | `36.4 / 62.5 ms / 6` | `34.9 / 71.3 ms / 7` | Tighter single spike |
+| `gpu_wait_ms` / `preparing_ms` (65w) | `7.59 / 3.89 ms` | `7.48 / 3.88 ms` | `6.95 / 3.96 ms` | `-0.64 / +0.07 ms` |
+| GPU Busy / Mem Busy / Power (65w) | `98.2% / 11.6% / 196.4 W` | `98.1% / 11.7% / 193.5 W` | `97.9% / 12.1% / 200.0 W` | `+3.6 W` |
+| `RB dirty` L2 invalidations | `182,540` (`11.49/f`) | `195,062` (`12.26/f`) | `195,410` (`12.01/f`) | `+4.5%` to `+6.7%` |
+
+- **What the expectation got wrong:**
+  1. **`radv_force_exclusive_image=true` conflicts with `radv_disable_dcc_stores=true`:** In `radv_image.c:804-805`, `radv_image_alloc_single_sample_cmask` only allocates CMASK when `!radv_image_has_dcc(image) && image->exclusive`. Forcing `exclusive=true` on non-DCC `STORAGE` render targets gave them CMASK metadata and fast-clear eliminates, driving draw slope up to `1.52 ms/1k` and regressing OLS@6.5k by `+0.19 ms` (`20.93 → 21.12 ms`) and heavy buckets by `-0.8` to `-2.3 FPS`.
+  2. **Stage 3b (without drirc flags) still failed to beat Stage 2 on draws-normalized frame time (`21.02 ms` vs `20.93 ms`, `+0.09 ms`, `1%` low `32.1` vs `32.5`),** even though `clamp batches/f` dropped (`118–120 → 111–115`) and `longest_ms` improved (`98.1 → 71.3 ms`). On GFX11, CP command-stream/UCONFIG/`SET_BASE` dedup and HWRT micro-barriers sit inside noise (`< 0.1 ms`), while skipping CP DMA shader prefetch on indirect dispatches likely hurt cold-ICache fetch latency on the `~500+/f` non-empty indirect compute dispatches (`CS_Prop/Tree_BatchCull`, `CS_BatchCullMeshlets`, active `66/f` `CS_RaytracingResolve*`).
+- **Verdict:** Reverted cleanly per policy; full diff preserved at `docs/tried/rt-60fps-stage3-cmdstream-prefetch-hwrt.patch`.
+
+### Stage 4 Offline Compiler Probe, RX 7900 XT Hardware-Floor Stopping Verdict & Final Visual Regression Check (`c90ed265`)
+
+- **Offline Stage 4 compiler probe (`isa_probe.exe` across 35 hot CS/MS/PS shaders from `known-shaders.bin`, no live run needed):**
+  1. **Mesh Shader occupancy:** All 9 hottest Mesh Shaders (`3b408d7e`, `8c8f0165`, `0a2ea81c`, `792314ea`, `fd08d25a`, `b7a81f5b`, `ba8d52f4`, `db875f50`, `30332cf8`) already compile on RADV GFX11 NGG to **`12–48` VGPRs, `0` spills, and `32` subgroups/SIMD (maximum occupancy)** — selective MS Wave32 has zero occupancy headroom.
+  2. **Convergent load sinking (`nir_opt_sink` with `nir_move_load_global | nir_move_load_ssbo | nir_move_load_ubo | nir_move_only_convergent`):** Produced **`0` VGPR reductions and `0` SGPR spill reductions** on the heaviest spilling compute shaders (`a5dcdb5a`: `1,171` SpS / `192` VGPRs; `a53a7977`: `962` SpS; `8bbcbda6`: `126` SpS; `915ed81e`: `106` SpS; `6f225b64`: `252` VGPRs / `76` SpS) because register pressure originates inside live divergent control-flow regions rather than entry-block-hoisted loads.
+  3. **Compute Shader Wave32 headroom:** All 13 hottest CS shaders are either already Wave32 (`a5dcdb5a`, `8bbcbda6`, `915ed81e`, `6d7fe774`, `2dc364df`), Wave64-locked by cross-lane ops (`5dc3b259`, `6f225b64`, `a53a7977`, `a64f464c`, `17af15c4`), or tiny `thr=64` dispatches (`26` shaders totaling `0.48 ms` in FINE telemetry, `< 0.1 ms` `[inference]` potential). Probe edits were discarded cleanly and `deps/mesa` + `deps/vkd3d` + `victory.exe` were rebuilt cleanly from `unstable` (`c90ed265`).
+
+- **Principled Hardware-Floor Stopping Verdict (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, RT On):**
+  - **Gap to `60.0 FPS` (`16.67 ms`):** Current all-time draws-normalized best on `unstable` (`Stage 2`, `56d940f7` / `c90ed265`) is **`20.93 ms` (`47.78 FPS` OLS@6.5k skip-30s)** — **`4.26 ms` (`20.4%`) above `16.67 ms`**.
+  - **Title + closed-source upscaler floor already exceeds `16.67 ms`:** Even with **RT completely OFF (`nort`)**, the 6-min BuildWatch baseline is **`20.07 ms` (`49.81 FPS` @ 6.5k)** — still `3.40 ms` (`10.2 FPS`) short of `60.0 FPS`; total RT cost is only **`0.86 ms`**. In `play-diag-profile-rt-2m.log` (89 steady 1 s reports, `22.34 ms` diag / `20.93 ms` release), **`82.2%` (`18.36 ms`) is the Xbox Series X title's own shaders** (`game: compute` `9.27 ms` [41.5%], `game: mesh` `7.12 ms` [31.9%], `game: draw` `1.97 ms` [8.8%]) plus **`1.15 ms` (5.1%) inside the closed-source FSR 4.1.2 WMMA upscaler** = **`19.51 ms` (`51.3 FPS`) before any port overhead at all** (`2.84 ms` over `16.67 ms`).
+  - **Diminishing returns confirmed empirically:** With the high-leverage general optimizations already landed (vkd3d in-ring barrier CB + folded `transition_cmd`, selective GFX11+ PS Wave32, strictly bounded `preclamped_heap_bounds` SMEM speculation/LICM, `RADV.alu` bridges, `RADV_LAZY_L2_WRITEBACK=3` preserving `98.8%` GL2, `builder_lean` HWRT, `1024×4` indirect clamp, `VICTORY_CROSS_QUEUE_JOIN`), cutting `-16..23%` PS VALU & `-87..100%` SGPR spills across the 6 heaviest PS yielded `-0.14 ms` (`+4.7 W`), Stage 3 command-stream/HWRT/prefetch trimming was flat (`+0.09 ms`), and Stage 4 compiler probes found zero remaining general occupancy/spill wins. Closing the remaining `4.26 ms` to `60.0 FPS` on RX 7900 XT at native 1440p FSR 4 Quality with RT On is not achievable without quality-degrading cheats (lowering resolution/FSR preset, forcing coarse VRS, enabling Frame Generation, disabling RT/shadows) or unsound title-specific hacks `[inference]`. Stopping cleanly here per the principled stopping rule.
+
+- **Final Extensive Visual Regression Check on Clean `unstable` (`c90ed265`, rebuilt `vkd3d` + `mesa` + `victory.exe`):**
+  - **RT On (6-min BuildWatch 1440p `downtown`, `20261211-095122-rt-buildwatch`, `play-60fps-stage2-rt-6m.log`):** **`48.2` raw (`15,890` f at `6,769` draws/f) / `20.93 ms` (`47.78 FPS`) OLS@6.5k skip-30s (`20.90 ms / 47.84 FPS` full 71w)**, `20.5 ms` median, `32.5 / 23.0` 1%/0.1% lows, `0` log errors, `0` clamped meshlet triangles, `0` HWRT losses across `78.5M` BLAS instances; side-by-side screenshot inspection confirmed clean exterior skyline, clouds, highway shadows, RT glass/vehicle reflections, balconies, palm/deciduous foliage, and crisp road markings.
+  - **RT Off (2-min BuildWatch 1440p `downtown`, `20261211-110453-nort-buildwatch`, `play-final-visual-nort-2m.log`, `samples-20261211-110455.csv`):** **`49.5` raw (`4,457` f at `6,389` draws/f) / `20.54 ms` (`48.68 FPS`) OLS@6.5k (`n=18`, slope `1.25 ms/1k`)**, `19.9 ms` median, `32.0 / 24.3` 1%/0.1% lows, `15.9 GB` peak VRAM, `4.3 GB` RAM, `L2` kept `98.8%` (`5,652,965` kept vs `71,508` RB-dirty), `exit 0`, **`0` log errors**; side-by-side screenshot inspection confirmed clean harbor, arena, bridge, skyline, water reflections, palm trees, and vehicle geometry with zero visual regressions.
+
+---
+
+## Issue Triage (`#1051`, `#1057`) & Conservative Audit of 10 Recent Open PRs (`8b938fe9`)
+
+### Issue Triage
+- **Issue `#1051` (movable world props disappearing when displaced, reported on `ee102458`):** Confirmed resolved on `e9da04fe` (which includes `dee1aab7`'s `Shadow::reach` fix) and closed by the reporter after 40 minutes of gameplay with zero missing props. No further patch required.
+- **Issue `#1057` (`5adf8dc9`, `0b63ab79`):**
+  1. **FrameGen 4.x ML provider discovery (`crates/victory-gpu/src/framegen.rs`, `host.rs`):** `load()` previously queried `find_provider` with a null device, enumerating only built-in 3.x analytical providers (`3.1.6`) and missing ML `4.0.2` on supported GPUs. Added device-aware `select_provider(..., device.as_raw(), b"4.")` in both `Presentation::renew()` (direct & proxy generator) and `Presentation::create()` (proxy swapchain), with automatic fallback to the built-in 3.x provider if no 4.x provider is advertised or if creation returns an error.
+  2. **Dedicated raw mouse input thread (`crates/victory-hle/src/modules/gameinput/mouse.rs`, `README.md`):** Replaced `hwndTarget=NULL` title-window `WM_INPUT` delivery (which clumped raw motion onto the title's ~40 ms message pump) with a dedicated `victory-mouse-sink` thread owning a hidden `WS_POPUP` window registered with `RIDEV_INPUTSINK` (`VICTORY_MOUSE_SINK=0` opt-out). Hardened with `RAW_INIT` mutex serialization (preventing concurrent fallback overwrites), `GetModuleHandleW(NULL)` `hInstance`, `DestroyWindow` cleanup on failed registration, and lock-free `CAPTURE_ACTIVE` + `CAPTURED_WINDOW` + `MAP_OPEN_HINT` / `MAP_RELEASED` / `MENU_RELEASED` / foreground gating.
+
+### Conservative Audit of the 10 Most Recent Open PRs (`tommiehansen` / `delacor`)
+All 10 most recent open PRs were by `tommiehansen` (`delacor`'s newest open PR is `#933`). Every PR was audited line-by-line against `unstable` assuming incompleteness until proven correct:
+- **Batch 1 — Launcher, Docs & Build (`feat/pr-batch-launcher-docs-build` — all 6 merged with `-x`):**
+  - **`#1048` (`80e01aba`, hardened in `1bf0a1bd`):** Prefer preceding `<=10 s` same-adapter `page fault` / `ring timeout` over recovery `reset` lines in issue titles. Hardened `_gpu_incident_title()` to slice from the selected last matching index rather than `highlights.index(first)` (avoiding wrong slices on duplicate reset lines) + regression test.
+  - **`#1049` (`309db619`):** Classify Phoenix (`0x15bf`) and Phoenix 2 (`0x15c8`, already in `_AMD_IGPU_IDS`) as `GpuArch.RDNA3`.
+  - **`#1050` (`00e5bd91`, `d8f59209`):** Document `VICTORY_PAD_FOCUS` and `VICTORY_ONE_PAD` defaults (verified on by default in `gameinput.rs:601,2625`), fix stale Rust doc comment, and add NVMe (`#636`), Distrobox host audio (`#619`), and Zen 5 `split_lock_detect` (`#570`) troubleshooting rows.
+  - **`#1052` (`79203f9d`):** Match `=== VIctory Play (gamescope) exited with code N ===` in `_PLAY_EXIT_RE` so specific preceding errors beat Gamescope wrapper exit codes.
+  - **`#1054` (`8a20bc78`):** Preserve compact diagnostic attachment prompt + `bug` label when summary or filename overflows `MAX_ISSUE_URL`.
+  - **`#1042` (`db5a3268`, draft):** Pass `-Dvalgrind=disabled` in `setup.sh` for both `meson setup` and `meson configure` (`deps/mesa/meson.options:464` verified; live `./setup.sh mesa` incremental rebuild passed in `33 s`, `exit 0`, preserving `RADV_BUILD_ID` and pipeline cache).
+- **Batch 2 — GPU (`feat/pr-batch-gpu` — both merged with `-x`):**
+  - **`#1056` (`9dd8daca`, `b701f763`, `90b13303`, tested in `8b938fe9`):** Bounded 64 MiB / 10 s / `<512 MiB` RAM reuse pool for retired ordinary (`!window`, `on_card`) 256 KiB shadow CPU staging buffers. Audited every `two_sided`, `card_side`, `card_data`, `CardPlan`, and `Unmap` site (`shared_buffer()` is persistently mapped L0 `WRITE_BACK` `COMMON`, never unmapped; `Drop for Shadow` runs only after all `Arc<Shadow>` refs including `CardPlan._synced` drop; `references(&buffer) == 1` checked on both `give` and `take`; full 256 KiB zeroed on `take`). Added live D3D12 unit test verifying size gating, refcount refusal, COM reuse, and zero-fill.
+  - **`#1053` (`c390e824`, adapted for `unstable` `ps_vrs_unsafe`):** Single-decode `classify_stores(&programs)` mathematically verified branch-for-branch against `stores`, `stores_any_uav`, and `stores_by_address` (`1,027`-case differential test). Caught and fixed the `unstable` compile conflict where PR `#940`'s `ps_vrs_unsafe` called `stores_any_uav(ps)` (routed through `classify_stores(std::slice::from_ref(ps)).1`).
+- **Skipped / Already Merged:**
+  - **`#1040` (`perf(formats): share AVX2 BCPack rANS model lookups`):** Skipped — targets `main`'s older `Models`/`x86::V` decoder, superseded on `unstable` by Wave 5.1's 16-lane register-resident `bcpack/avx2.rs` (`ModelTable`).
+  - **`#1039` (`perf(gpu): specialize singleton host job joins`):** Already merged identically on `unstable` at `bca82452` (`b81b0860`, zero new commits).
+
+### Verification & Regression Benchmarks (`8b938fe9`)
+- **Offline & Wine suites (`0` failures across every suite):** `victory-core` `45/45`, `victory-formats` `88/88`, `victory-shader` `324/324`, `victory-gpu` **`654/654`** (incl. `1,027` `single_decode_store_differential`, live D3D12 staging-pool test, FrameGen device provider test) + live RX 7900 XT UM card test **`1/1`** (`25.26 s`), `victory-hle` **`292/292`** (incl. `mouse_sink_env_and_forwarding_gates`), `victory-loader` **`146/146`**, `launcher/tests` **`120/120`**, `tools/test-*.sh` **`7/7`**, `bash -n`, and live `./setup.sh mesa` (`33 s`, `exit 0`, `valgrind=disabled`, `RADV_BUILD_ID` unchanged).
+- **6-min BuildWatch 1440p RT `downtown` regression benchmark (`20261211-141046-rt-buildwatch`, `play-pr-1057-batch-rt-6m.log`, `samples-20261211-141047.csv`, `BENCH_NO_RESTART=1`):**
+  - **Pre-run expectation `[inference]`:** Parity with Stage 2 (`56d940f7`: `48.2` raw / `20.93 ms` OLS@6.5k / `32.5` 1% low / `0` errors) plus clean `VICTORY_MOUSE_SINK` startup and faster pipeline restore.
+  - **Measured vs Stage 2 (`20261211-095122-rt-buildwatch`):** Raw avg **`48.3` vs `48.2 FPS`** (`15,950` vs `15,890` f), median **`20.5` vs `20.5 ms`**, p90 **`24.8` vs `25.2 ms` (`-0.4 ms`)**, p95 **`26.2` vs `26.7 ms` (`-0.5 ms`)**, p99 **`30.8` vs `30.8 ms`**, 1% low **`32.5` vs `32.5`**, 0.1% low `21.1` vs `23.0`, longest **`92.7` vs `98.1 ms`** (`0` `>100 ms`), `>25 ms` windows **`5` vs `8`**, `preparing_ms` **`3.70` vs `3.79 ms`** (new low), `gpu_wait_ms` **`7.46` vs `7.59 ms`**, peak VRAM/RAM **`15.7 / 4.5 GB`** (vs `15.9 / 4.7 GB`), startup `n=4096` pipeline restore **`8.7 s` vs `10.1 s` (`-1.4 s` with `#1053`)**, OLS@6.5k `21.24` vs `20.93 ms` (`last65w` at `-378` fewer draws `6,391` with one `26.49 ms / 6.5k` traffic window — within run-to-run traffic RNG spread), `0` clock gaps `>1.4 s`, **`0` errors**, **`0` clamped tris**, **`0` HWRT losses** (`77.68M` instances), `mouse: raw mouse input on its own thread (VICTORY_MOUSE_SINK)` active, spotless screenshot.
+- **1-min live FrameGen direct smoke test (`20261211-141919-rt-conf`, `play-1057-fg-direct-smoke.log`, `VICTORY_FIDELITYFX_FRAMEGEN=1`, `DIRECT=1`):** Confirmed `select_provider` queried live `amd_fidelityfx_framegeneration_dx12.dll` with RX 7900 XT `ID3D12Device`, cleanly fell back to `provider="3.1.6" with_device=false`, generated frames (`rendered=3 generated=3 presents=6`), `0` errors, clean exit.
+
+---
+
+## Nightvertex PR Audit (`#1060`–`#1071`, `FORK_TRANSLATOR_REVISION=20`, `4f67b3f3`)
+
+Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based on `origin/main` `8ee35728`) line-by-line against `unstable` (`27a859f8`, which includes HDR10/Wayland/VRR and Intel XeSS `#1045`).
+
+### Merged (`9` PRs, `16` commits preserving original Git authorship)
+- **`#1060` (`36931c5b`, `nightvertex`):** Clamp `walked_window` in `crates/victory-gpu/src/draw.rs` to the indirect buffer's end instead of overshooting past it.
+- **`#1061` (`3ad2bb75`, `nightvertex`, Co-authored-by `ExzoTikStyle`):** Fix `ResourceDesc1` ABI size (`64` bytes) and `allocation_info2` description stride in `crates/victory-gpu/src/resource.rs`.
+- **`#1062` (`7120e7ad`, `nightvertex`, Co-authored-by `niiniiniintje`):** Bound impulse-response reads in `crates/victory-hle/src/modules/dsp.rs` (`MAX_IR_FLOATS = 0x8_0000`).
+- **`#1067` (`76f61361` `ratatrampa007`, `548386fc` `nightvertex`):** Gate the `768 MiB` `targets_room_kept()` floor on active world draws and keep the lock-free `LATCHED` state inside the tracker (`crates/victory-gpu/src/resource.rs`).
+- **`#1068` (`acad1a84` `Jojonobody2`, `65bc588d` `Oliwier Kulczycki`):** Emit a dedicated `long frame` breakdown line (`ms`, `preparing_ms`, `gpu_wait_ms`, `copy_ms`, `copy_mb`, `texture_ms`, `texture_mb`) for frames `>= 50 ms`, capped by `VICTORY_LONG_FRAMES` (default `50,000`, `crates/victory-gpu/src/host.rs`).
+- **`#1069` (`58cdfcea`, `Serph91P`):** Add opt-in `VICTORY_METER_OCCLUDED=1` so the frame meter can continue counting frames when the game window is covered (`crates/victory-gpu/src/host.rs`, `README.md`).
+- **`#1070` (`2a1b2f00`, `nightvertex`):** Mark a placed page as taken (`taken.max(1)`) in `Memory::place` (`crates/victory-gpu/src/memory.rs`) so it is not uploaded whole a second time.
+- **`#1066` (`bf0cb2a7`, `fe4a0576`, `02ee5b61`, `9e11d78c`, `c72ba840`, `1245c435`, `Tommie Hansen`):** Prune unreachable CFG blocks before SSA, reuse structural/dominator tables with a sparse fallback on dead-block namespaces, and bump `FORK_TRANSLATOR_REVISION` **`19 → 20`** (`crates/victory-shader/src/ir.rs`, `structure.rs`, `crates/victory-gpu/src/fork.rs`). `BREAKING CHANGE`: requires `./run.sh shaders && ./run.sh warm` (active pipeline cache key `931627d1d5e139ea`).
+- **`#1071` (`4f67b3f3`, `delacor`):** Fix 32-bit shift UB in `vkd3d-proton`'s `IASetVertexBuffers` (`view_count == 32 ? UINT32_MAX : ...`) in `patches/vkd3d.patch` (applied to `deps/vkd3d/libs/vkd3d/command.c` and rebuilt via `./setup.sh vkd3d`).
+
+### Held Back (`3` PRs — not merged)
+- **`#1063` (`fix(gpu): keep the joint between submissions taken along on one queue`):** Reverts `0627ba69`'s same-queue join skip by default (`+8.6` GPU joints/frame, `+5.5` full host waits/frame on author's route) with no observed fault, was measured only at a 30 FPS cap on software RT (`VICTORY_HW_RT=0`), and does not cover `bca82452`'s singleton fast path in `queue/behind.rs` on `unstable`.
+- **`#1064` (`fix(gpu): record an aliasing barrier before a texture's first upload`):** Reverts `0627ba69`'s removal of `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` before first texture uploads by default without an observed fault or isolated measurement; in `vkd3d-proton`, an aliasing barrier forces a full `ALL_COMMANDS` GPU drain and RTAS-batch flush on every direct-queue first upload (including committed textures) while leaving `texture::ahead` unchanged.
+- **`#1065` (`fix(gpu): make the title's cache sync (slot 129) a wait again`):** Reverts `ffc372b4`'s non-RT no-op on command-list slot 129 (`sync_cache`) by default to a global UAV barrier without an observed fault or isolated cost measurement.
+
+### Offline Checks, Shader Rebuild & Regression Benchmark (`4f67b3f3`)
+- **Offline & Wine suites (`0` failures across all suites):** `./setup.sh vkd3d` rebuilt cleanly; portable Rust `victory-core` `46/46`, `victory-shader` `335/335`, plus `victory-pe`, `victory-formats`, `victory-game`, `victory-pipeline`; Wine `victory-gpu` **`662/662`**, `victory-hle` **`298/298`**.
+- **Shader translation & early warm (`FORK_TRANSLATOR_REVISION=20`, key `931627d1d5e139ea`):** `./run.sh shaders` (`local/run/shaders-nv-rev20.log`: `25,694` shaders in `116 s`, `0` new failures), `./run.sh warm` (`local/run/warm-nv-rev20.log`: `6,188/6,188` early pipelines in `16 s`, `0` refused/hung).
+- **Pre-run expectation `[inference]`:** Frame-time parity with `8b938fe9` / Stage 2 (`56d940f7`: `48.2–48.3` raw FPS, `20.93–21.24 ms` OLS@6.5k, `20.5 ms` median, `32.5` 1% low, `0` errors), plus `#1068` `long frame` lines firing cleanly for any `>= 50 ms` frame and `#1066` rev-20 shaders rendering with zero visual or HWRT regressions.
+- **6-min BuildWatch 1440p RT `downtown` (`20261211-172715-rt-buildwatch`, `play-nv-prs-bench-6m.log`, `samples-20261211-172716.csv`, go `2026-12-11T16:27:56Z`, `BENCH_NO_RESTART=1`):**
+  - **Measured vs `8b938fe9` (`20261211-141046-rt-buildwatch`) / Stage 2 (`20261211-095122-rt-buildwatch`):**
+    - Raw avg **`48.2` vs `48.3 / 48.2 FPS`** (`15,893` frames / `330 s`; `71` full route windows `47.8` mean at `6,803` draws/f; `65` skip-30s windows `mean_draws=6,808.9`, `mean_ms=21.34`, slope `1.41 ms/1k`).
+    - Draws-normalized **`OLS@6.5k = 20.90 ms (47.85 FPS)`** skip-30s (vs `21.24 ms` on `8b938fe9`, `20.93 ms` on Stage 2 — parity / slight edge within run variance).
+    - Median **`20.5` vs `20.5 / 20.5 ms`**, p90 **`25.0` vs `24.8 / 25.2 ms`**, p95 **`26.3` vs `26.2 / 26.7 ms`**, p99 **`31.3` vs `30.8 / 30.8 ms`**.
+    - Lows & spikes: 1% low **`32.0` vs `32.5 / 32.5`**, 0.1% low **`22.1` vs `21.1 / 23.0`**, lowest 1 s **`36.1` vs `32.4` (`+3.7 FPS`)**, longest frame **`79.4` vs `92.7 / 98.1 ms`**, `>50 / >100 ms` **`7 / 0` vs `13 / 0`** (`#1068` logged all `7` `>= 50 ms` frames cleanly with per-phase breakdown).
+    - CPU / GPU / memory: `preparing_ms` **`3.77` (`3.87` skip-30s)** vs `3.70 / 3.79 ms`, `gpu_wait_ms` **`7.40` (`7.27` skip-30s)** vs `7.46 / 7.59 ms`, `copy_ms` `0.62 ms`, card busy `99.6 %` (`sysfs gpu_busy 97.9%`, `215.5 W`, `sclk 2,727 MHz`, `mclk 1,249 MHz`), peak VRAM/RAM **`15.3 / 4.5 GB`** (vs `15.7 / 4.5 GB`).
+    - Streaming & stability: `picked_textures` `longest_touch_wait_ms=0.0`, `longest_settle_ms=0.0`, `longest_page_move_ms=0.0`, `longest_print_parts_ms=1.10,2.13,2.60`; `texture_late` `written_to_shown` route-delta mean **`26.62 ms`**; **`0` clock gaps `> 1.4 s`**, **`0` log `ERROR`s**, **`0` clamped meshlet tris**, **`0` HWRT losses across `77,846,206` BLAS instances**, spotless `screenshot.png`.
+  - **What did not move / expectation notes:** Median frame time (`20.5 ms`) and raw avg (`48.2 FPS`) were unchanged as expected (this batch is correctness, diagnostics, and compiler cleanup rather than a GPU throughput pass); `1%` low (`32.0` vs `32.5`) and `p99` (`31.3` vs `30.8 ms`) sit inside normal traffic RNG variance, while worst-case spikes (`79.4 ms`, `7` `>50 ms`, `36.1` lowest 1 s) were cleaner than `8b938fe9`.
+
+---
+
+## Pre-Release Verification: PR `#1073` & 59-Minute Live Wayland + VRR + HDR10 + HWRT Soak (`fea0f4ea`)
+
+- **PR `#1073` (`16f3567a`, `delacor`, merged at `30e5a125`):** Use `self.console_lane()` for DPP `row_mask` bits in split-wave64 compute shaders (`self.halves.is_some()` in `crates/victory-shader/src/emit/lower.rs`, regression test in `wave64_tests.rs`). Verified `victory-shader` `335/335` native and `29/29` Wine `wave64_tests` on RX 7900 XT (`dpp_row_mask_addresses_both_halves_of_a_console_wave` confirmed all 64 console lanes on hardware); `./run.sh shaders` re-checked `25,694` retail shaders (`0` changed on RDNA 3), and `./run.sh warm` built `6,188/6,188` early pipelines in `16 s` (`2a582c211fb5dc5a`).
+- **59-minute live soak (`fea0f4ea`, `play-20261211-182716.log`, `samples-20261211-182716.csv`, `soak-sys-20261211-182716.csv`, go `2026-12-11T17:35:19Z` → `18:26:30Z`, `607` × 5 s windows / `152,523` frames, standing in a busy area with native Wayland + VRR + HDR10 two-plane `format=24, space=12, blend=Hdr10SdrUi, 1000 nits` + `VICTORY_UI_PLANE=3840x2160` + `VICTORY_FSR=quality` + HWRT):**
+  - **Pre-run expectation `[inference]`:** Flat VRAM/GTT/descriptor/allocator counts over ~1 hour, `0` errors / HWRT losses / clock gaps `> 1.4 s`, no progressive frame-time degradation.
+  - **Measured:** **49.6 FPS** mean / **47.5 FPS** median (`20.93 ms` mean, `21.05 ms` med, `5,791` draws/f, `worst-10% 38.8 FPS`, `preparing_ms 3.25 ms`, `gpu_wait_ms 5.80 ms`, `copy_ms 0.73 ms`, `0` dropped frames, **`0` clock gaps `> 1.4 s`**); 1 s `stats: clock` (`3,037 s`) `20.92 ms` mean, `28.09 / 31.21 ms` p95/p99, `72` (`0.05%`) `>= 60 ms`, `12` (`0.01%`) `>= 100 ms` (`2` cold pipeline compiles `439.8 ms` & `150.6 ms` out of `6` total first-use misses across the hour, plus `10` `35–84 MB` texture-upload bursts with `preparing_ms 70–110 ms`).
+  - **Memory, HWRT, clocks & thermals:** VRAM flat `17,725 → 17,549 MB` (`-176 MB`), GTT flat `9,996 → 9,780 MB` (`-216 MB`), UM fixed at `8,970 MB` RAM / `3,057 MB` VRAM (`29` pools, `0` refused across `7.84M` maps / `1.39M` unmaps), view slots flat (`524,309` taken / `131k–138k` free), steady-state allocator churn `0.0/s`, decoded meshlet cache inside `256 MiB` cap, **`0` HWRT losses across `1,119,867,868` BLAS instance lookups** (`12.97M` refits, `433.8k` builds, `840.2k` TLAS builds), **`0` log `ERROR`s**, **`0` kernel `amdgpu`/`drm`/`oom` errors**, `gpu_busy 97.2%`, `212.9 W`, SCLK `2,689 MHz`, MCLK `1,249 MHz`, Junction `82–83°C`, Mem `92°C`.
+  - **Streaming & day/night step:** `picked_textures` `longest_touch_wait_ms=0.00`, `longest_settle_ms=0.00`, `longest_page_move_ms=0.00`, `longest_print_parts_ms` med `[2.20, 2.81, 2.46] ms`; `new_texture` `26.3 ms` (`6/607 > 50 ms`), `sharper_level` `23.8 ms` (`5/607 > 50 ms`), `written_to_shown` `157.2 ms` (`145/607 > 50 ms`, trending down `233 → 92 ms` across the hour; `1` `card has no room for more` warning at `t=3.5 m`). At `t=24.35–24.52 m`, `joints` jumped `21.4 → 51.0`, `full waits` `12.3 → 23.7`, and OLS@6.5k stepped `21.55 → 23.52 ms`, then held flat/slightly improved (`23.52 → 23.17 ms`) for 24 minutes until dropping back (`27` joints / `21.08 ms` @ 6.5k) at `t=50 m` — a clean 24-minute half-cycle consistent with GTA's 48-minute day/night lighting switch rather than a leak `[inference]`.
+  - **What the expectation got wrong / side finding:** Early audio stutters and periodic `~55 ms` spikes were traced live to a flapping USB Blue Microphone (`error -71`, disconnecting every 10–40 s and causing WirePlumber + Wine WASAPI stream resets); unplugging it stopped the disconnects cleanly.
+- **Launcher `0.2.9` fix (`launcher/victory_launcher/core/cache_status.py`):** Updated `detect_hwrt_shader_log_mtime()` to recognize `"the ray-tracing node test by the card's own instruction on=true"` (what `./run.sh shaders` actually logs) for legacy logs predating `.translated-sets`, without overriding mismatched `translator` summary lines, and bumped Xmemlauncher to `0.2.9` ahead of promoting `unstable → test → main`.
+
+
+
+
+
+
+
+
+
+
+
+
+

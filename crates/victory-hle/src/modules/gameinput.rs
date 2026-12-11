@@ -2619,7 +2619,7 @@ mod host {
     }
 
     /// Whether pads are read only while our window has focus
-    /// (`VICTORY_PAD_FOCUS=1`; off by default, as the console reads pads).
+    /// (`VICTORY_PAD_FOCUS=1`; on by default, set `0` to read pads without focus).
     fn pad_needs_focus() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_PAD_FOCUS").is_none_or(|v| v != "0"))

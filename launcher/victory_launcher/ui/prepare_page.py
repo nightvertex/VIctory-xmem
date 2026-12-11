@@ -153,9 +153,10 @@ class PreparePage(Gtk.Box):
         step_defs = [
             ("setup", "1. Full Setup (./setup.sh)", "Downloads & builds MSVC SDK, DXC, patched Mesa RADV, vkd3d-proton, prefix & VIctory.", "Run Setup"),
             ("fsr4", "2. Install AMD FSR 4 & Frame Gen (./setup.sh fsr4)", "Fetches FidelityFX FSR 4 upscaler & frame-generation DLLs into deps/fsr4/.", "Install FSR 4"),
-            ("build", "3. Build VIctory Binary (./build.sh build)", "Compiles victory.exe and updates victory.source to match HEAD.", "Build"),
-            ("shaders", "4. Translate Game Shaders (./run.sh shaders)", "Translates shaders from your game dump into local/cache/shaders/.", "Run Shaders"),
-            ("warm", "5. Warm GPU Pipelines (./run.sh warm)", "Pre-compiles known pipelines so gameplay avoids shader-compilation hitches.", "Run Warm"),
+            ("xess", "3. Install Intel XeSS (./setup.sh xess)", "Fetches Intel XeSS Super Resolution (libxess.dll) into deps/xess/.", "Install XeSS"),
+            ("build", "4. Build VIctory Binary (./build.sh build)", "Compiles victory.exe and updates victory.source to match HEAD.", "Build"),
+            ("shaders", "5. Translate Game Shaders (./run.sh shaders)", "Translates shaders from your game dump into local/cache/shaders/.", "Run Shaders"),
+            ("warm", "6. Warm GPU Pipelines (./run.sh warm)", "Pre-compiles known pipelines so gameplay avoids shader-compilation hitches.", "Run Warm"),
         ]
         for step_id, title, subtitle, btn_label in step_defs:
             row = make_action_row(title, subtitle)

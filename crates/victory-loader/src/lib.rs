@@ -22,6 +22,8 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+mod after;
+#[cfg(windows)]
 pub mod bench_route;
 #[cfg(windows)]
 pub mod callhook;
@@ -39,12 +41,19 @@ pub mod weather;
 pub mod haptics;
 pub mod keyboard_events;
 pub mod memory_budget;
+pub(crate) mod near;
 pub mod pad_effects;
+pub mod pool_sizes;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 pub(crate) mod publish;
 pub mod range_allocator;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod recording_threads;
+pub mod relocate;
+#[cfg(windows)]
+mod replay;
 pub mod resolution;
 pub mod resolve;
 #[cfg(windows)]
@@ -56,12 +65,17 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod ultrawide;
+#[cfg(windows)]
 mod ps5_rumble;
 #[cfg(windows)]
 mod vehicle_notch;
 #[cfg(windows)]
 mod windows;
+mod x86_decode;
 
+#[cfg(windows)]
+pub use after::call_after;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 #[cfg(windows)]
@@ -70,6 +84,13 @@ pub use crash::{
     report_unhandled,
 };
 pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use relocate::{MoveError, Moved, Site, function_ends, search};
+#[cfg(windows)]
+pub use relocate::move_data;
+#[cfg(windows)]
+pub use replay::{
+    MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install,
+};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 pub use resolve::{ImportResolver, Provenance, Resolution};

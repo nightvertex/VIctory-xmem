@@ -773,4 +773,52 @@ mod tests {
         let release = slot::<extern "system" fn(This) -> u32>(heap, 0x10);
         assert_eq!(release(heap), 0);
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch5_native_query_boundary() {
+        let gpu=crate::host::host().expect("WARP host");
+        let null=std::ptr::null();
+        let mut heap=null;
+        assert_eq!(create(null,&Desc{kind:HEAP_OCCLUSION,count:4,nodes:0},&HEAP_IIDS[0],&mut heap),S_OK);
+        let mut allocator=null;
+        assert_eq!(crate::list::create_allocator(null,0,&crate::object::IUNKNOWN,&mut allocator),S_OK);
+        let mut list=null;
+        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&crate::object::IUNKNOWN,&mut list),S_OK);
+        assert!(crate::list::host_list(list).is_none());
+        let buffer=crate::resource::test_buffer(4096);
+        let (data,size)=crate::resource::buffer_bytes(buffer).unwrap();
+        assert!(size>=4096);
+        unsafe{data.write_bytes(0xa5,4096);}
+        let begin=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe0);
+        let end=slot::<extern "system" fn(This,This,u32,u32)>(list,0xe8);
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        begin(list,heap,OCCLUSION,0);
+        end(list,heap,OCCLUSION,0);
+        for i in 0..65 {
+            let at=(i%8)*32;
+            resolve(list,null,OCCLUSION,0,2,buffer,at);
+            resolve(list,heap,OCCLUSION,0,1,buffer,at+8);
+            resolve(list,null,BINARY_OCCLUSION,0,1,buffer,at+16);
+            resolve(list,heap,OCCLUSION,3,8,buffer,at+24);
+        }
+        assert_eq!(close(list),S_OK);
+        let translated=crate::list::thin::submitted(&[list]);
+        assert_eq!(translated.len(),1);
+        translated[0].wait();
+        assert!(unsafe{std::slice::from_raw_parts(data,4096)}.iter().all(|&b|b==0xa5));
+        gpu.execute(&[crate::list::host_list(translated[0].back()).expect("translated list")]);
+        for at in (0..256).step_by(32) {
+            for (i,want) in [OLD,0,1,OLD].into_iter().enumerate() {
+                assert_eq!(unsafe{data.add(at+i*8).cast::<u64>().read_unaligned()},want);
+            }
+        }
+        assert!(unsafe{std::slice::from_raw_parts(data.add(256),4096-256)}.iter().all(|&b|b==0xa5));
+        drop(translated);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        for o in [list,buffer,allocator,heap] {assert_eq!(release(o),0);}
+        println!("BATCH5_NATIVE_QUERY_BOUNDARY exact");
+    }
+
 }

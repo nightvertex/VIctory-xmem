@@ -173,6 +173,21 @@ pub(crate) fn total_physical_ram() -> Option<u64> {
     ok.then_some(m.ullTotalPhys)
 }
 
+/// Live process working set (RSS) in bytes, from `K32GetProcessMemoryInfo`.
+pub(crate) fn process_working_set_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) } != 0;
+    ok.then_some(c.WorkingSetSize as u64)
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -417,6 +432,7 @@ fn sweep() {
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
+    crate::shadow::trim_staging_pool();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
     static LAST_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -433,10 +449,13 @@ fn start_sweep() {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("victory-sweep".into())
-            .spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-                if host().is_some() {
-                    sweep();
+            .spawn(|| {
+                crate::cores::pin_background_worker("victory-sweep");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    if host().is_some() {
+                        sweep();
+                    }
                 }
             });
     });
@@ -563,6 +582,7 @@ fn burier() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, u64, Retire
         std::thread::Builder::new()
             .name("victory-bury".into())
             .spawn(move || {
+                crate::cores::pin_background_worker("victory-bury");
                 // SAFETY: plain priority call on our own background thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
@@ -1093,8 +1113,15 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(
-                amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            victory_shader::emit::set_host_rdna(rdna);
+            let radv_bridges = rdna
+                && crate::um::available()
+                && std::env::var_os("VICTORY_RADV_BRIDGES").is_none_or(|v| v != "0");
+            victory_shader::emit::set_host_radv(radv_bridges);
+            tracing::info!(
+                on = radv_bridges,
+                "custom RADV shader instruction bridges"
             );
         }
         // The console's ray-tracing node test by the card's own instruction,
@@ -1539,6 +1566,24 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 }
 
 /// A host command list and its allocator, always used together.
+/// Process-wide latch set once any `ExecuteIndirect` with a non-null count
+/// buffer has ever been recorded. While `false`, title indirect argument
+/// buffers are read exclusively by our compute clamp pass (never directly by
+/// `ExecuteIndirect` on PFP), which finishes via `waits::CLAMPED` before draws
+/// begin.
+static ANY_INDIRECT_COUNT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records that an `ExecuteIndirect` with a title count buffer ran.
+pub(crate) fn mark_indirect_count() {
+    ANY_INDIRECT_COUNT.store(true, Ordering::Release);
+}
+
+/// Whether any `ExecuteIndirect` with a title count buffer has been recorded.
+pub(crate) fn had_any_indirect_count() -> bool {
+    ANY_INDIRECT_COUNT.load(Ordering::Acquire)
+}
+
 pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,
@@ -1631,6 +1676,8 @@ pub(crate) struct HostList {
     had_indexed: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any indirect execution since reset.
     had_indirect: std::sync::atomic::AtomicBool,
+    /// Whether this list recorded any host HWRT acceleration-structure build or copy since reset.
+    had_hwrt_build: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
     title_kind: std::sync::atomic::AtomicU8,
     /// Bitmasks of `VsharpRing` segments (8 segments) referenced by this list's
@@ -1726,12 +1773,27 @@ pub(crate) fn card_over_budget_lately() -> bool {
     over
 }
 
-/// Whether shared (NonLocal / GTT) memory usage is at or above 80% of its
-/// reported budget.
-pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+/// Whether shared (NonLocal / GTT) memory usage is at or above the pressure
+/// threshold (`80%` normally; `96%` when unified memory is active on constrained
+/// GTT budgets `<= 10 GiB` — e.g. 16 GiB RAM hosts where UM's pinned pools
+/// permanently occupy ~95% of GTT — while keeping 80% / ~3 GiB headroom on
+/// 32+ GiB hosts for HWRT).
+pub(crate) fn shared_memory_pressed_for(memory: Option<[u64; 4]>, um_active: bool) -> bool {
+    const SMALL_GTT_BUDGET: u64 = 10 << 30;
     memory.is_some_and(|[_, _, shared_budget, shared_used]| {
-        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 80
+        let pct: u128 = if um_active && shared_budget <= SMALL_GTT_BUDGET {
+            96
+        } else {
+            80
+        };
+        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * pct
     })
+}
+
+/// Whether shared (NonLocal / GTT) memory usage is at or above its pressure
+/// threshold for the current memory mode.
+pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+    shared_memory_pressed_for(memory, crate::um::active())
 }
 
 /// Cached check (100 ms window, matching [`card_over_budget_lately`]) for
@@ -2233,9 +2295,11 @@ struct JointBefore {
     before_draws: bool,
     before_rb_copies: bool,
     before_buf_copies: bool,
+    before_hwrt_build: bool,
     after_draws: bool,
     after_copies: bool,
     after_indexed: bool,
+    after_hwrt_build: bool,
 }
 
 impl JointBefore {
@@ -2244,9 +2308,11 @@ impl JointBefore {
         before_draws: true,
         before_rb_copies: true,
         before_buf_copies: true,
+        before_hwrt_build: true,
         after_draws: true,
         after_copies: true,
         after_indexed: true,
+        after_hwrt_build: true,
     };
 
     fn between(before: &[&HostList], after: &[&HostList]) -> Self {
@@ -2255,14 +2321,17 @@ impl JointBefore {
                 before_draws: true,
                 before_rb_copies: true,
                 before_buf_copies: true,
+                before_hwrt_build: true,
                 after_draws: true,
                 after_copies: true,
                 after_indexed: true,
+                after_hwrt_build: true,
             };
         }
         let before_draws = before.iter().any(|l| l.had_draws());
         let before_rb_copies = before.iter().any(|l| l.had_rb_copies());
         let before_buf_copies = !before_rb_copies && before.iter().any(|l| l.had_copies());
+        let before_hwrt_build = before.iter().any(|l| l.had_hwrt_build());
         let after_draws = after.iter().any(|l| l.had_draws() || l.has_twins());
         let after_copies = after.iter().any(|l| l.had_copies() || l.has_prelude_copies());
         // Indirect argument buffers are read by our compute clamp shaders
@@ -2271,13 +2340,16 @@ impl JointBefore {
         // index buffers; joints only need `INDEX_INPUT` PFP sync when a
         // subsequent list actually binds/reads an index buffer.
         let after_indexed = after.iter().any(|l| l.had_indexed());
+        let after_hwrt_build = after.iter().any(|l| l.had_hwrt_build());
         Self {
             before_draws,
             before_rb_copies,
             before_buf_copies,
+            before_hwrt_build,
             after_draws,
             after_copies,
             after_indexed,
+            after_hwrt_build,
         }
     }
 }
@@ -2334,7 +2406,7 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         let rt_ds_global = global_rt_ds_access_supported(host);
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
         let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
-        if crate::hwrt::rt_active() {
+        if crate::hwrt::rt_active() && jb.before_hwrt_build {
             sync_before |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
             access_before |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
@@ -2362,9 +2434,17 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
         if crate::hwrt::rt_active() {
-            sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
-            access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+            if jb.after_hwrt_build {
+                sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+                access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+            } else if jb.before_hwrt_build {
+                // Subsequent lifted RayQuery dispatches read freshly built
+                // BLAS/TLAS structures via COMPUTE/ALL_SHADING without
+                // triggering BUILD_RTAS's front-end `PFP_SYNC_ME` stall.
+                access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0;
+            }
         }
         if jb.after_draws {
             access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0;
@@ -2539,6 +2619,18 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+}
+
+// No array, mip, stencil plane, MSAA, read-only DSV or uncertain view.
+fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width != 0 && d.Height != 0
+        && d.DepthOrArraySize == 1 && d.MipLevels == 1 && d.SampleDesc.Count == 1
+        && v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+        && v.Flags == D3D12_DSV_FLAG_NONE
+        && matches!((d.Format.0, v.Format.0), (53, 55) | (39, 40) | (55, 55) | (40, 40))
+        // SAFETY: the exact discriminant was checked above.
+        && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -4138,34 +4230,126 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| {
+#[inline]
+fn joinable_precheck(next: &[&HostList]) -> bool {
+    !next.iter().any(|l| {
         l.deferred()
             .copies
             .iter()
             .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
-    }) {
+    })
+}
+
+/// For a single nonempty normalized range, combine the unconditional
+/// Copy/Run rejection with the range-dependent hazard scan.
+#[inline]
+fn joinable_single_range(range: (usize, usize), next: &[&HostList]) -> bool {
+    let written = [range];
+    let mut placed = false;
+    for list in next {
+        let deferred = list.deferred();
+        if let [Step::Fill(_, src, len)] = deferred.copies.as_slice() {
+            let end = *src + *len;
+            if *src < end && *src < range.1 && range.0 < end {
+                return false;
+            }
+            continue;
+        }
+        for step in &deferred.copies {
+            match step {
+                Step::Copy(..) | Step::Run(_) => return false,
+                &Step::Fill(_, src, len) => {
+                    let end = src + len;
+                    if src < end && src < range.1 && range.0 < end {
+                        return false;
+                    }
+                }
+                Step::Texture(upload) => {
+                    let (at, len) = upload.staging.memory();
+                    let end = at + len;
+                    if at < end && at < range.1 && range.0 < end {
+                        return false;
+                    }
+                }
+                Step::Placed(p) => match p.waits(&written) {
+                    place::Waits::No => {}
+                    place::Waits::ForReaders => placed = true,
+                    place::Waits::Yes => return false,
+                },
+                Step::Refresh(..) | Step::Host(..) | Step::BvhLand(..) => {}
+            }
+        }
+    }
+    !placed || !place::read_by(next, &written)
+}
+
+pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    let Some(first) = ahead.next() else {
+        return joinable_precheck(next);
+    };
+    let deferred = first.deferred();
+    if ahead.size_hint() == (0, Some(0)) && deferred.backs.is_empty() {
+        match deferred.writes.as_slice() {
+            [] => {
+                drop(deferred);
+                return joinable_precheck(next);
+            }
+            [(at, _, bytes)] => {
+                let range = (*at, *at + *bytes);
+                drop(deferred);
+                return if range.0 < range.1 {
+                    joinable_single_range(range, next)
+                } else {
+                    joinable_precheck(next)
+                };
+            }
+            [(a, _, a_bytes), (b, _, b_bytes)] => {
+                let first = (*a, *a + *a_bytes);
+                let second = (*b, *b + *b_bytes);
+                drop(deferred);
+                let valid_a = first.0 < first.1;
+                let valid_b = second.0 < second.1;
+                return match (valid_a, valid_b) {
+                    (false, false) => joinable_precheck(next),
+                    (true, false) => joinable_single_range(first, next),
+                    (false, true) => joinable_single_range(second, next),
+                    (true, true) => {
+                        let (lo, hi) = if first.0 <= second.0 {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        };
+                        if hi.0 <= lo.1 {
+                            joinable_single_range((lo.0, lo.1.max(hi.1)), next)
+                        } else {
+                            joinable_precheck(next)
+                                && blocked_by(&[lo, hi], next, false).is_none()
+                        }
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+    written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+        (at, at + rows.saturating_sub(1) * pitch + row)
+    }));
+    drop(deferred);
+    if !joinable_precheck(next) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = Vec::new();
-    for list in &ahead {
+    for list in ahead {
         let deferred = list.deferred();
-        written.extend(
-            deferred
-                .writes
-                .iter()
-                .map(|&(at, _, bytes)| (at, at + bytes)),
-        );
-        written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-                (at, at + rows.saturating_sub(1) * pitch + row)
-            }),
-        );
+        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    written.retain(|&(from, to)| from < to);
+    join_ranges(&mut written, std::iter::empty::<(usize, usize)>());
+    blocked_by(&written, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -4927,6 +5111,7 @@ impl Host {
                 had_draws: std::sync::atomic::AtomicBool::new(false),
                 had_indexed: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
+                had_hwrt_build: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 uav_ring_segs: std::sync::atomic::AtomicU8::new(0),
                 uav_ring_unsub: std::sync::atomic::AtomicU8::new(0),
@@ -6182,6 +6367,7 @@ impl HostList {
         self.had_draws.store(false, Ordering::Relaxed);
         self.had_indexed.store(false, Ordering::Relaxed);
         self.had_indirect.store(false, Ordering::Relaxed);
+        self.had_hwrt_build.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
         *self.indirect_run() = None;
@@ -6425,6 +6611,16 @@ impl HostList {
         self.had_indirect.load(Ordering::Relaxed)
     }
 
+    /// Notes that this list recorded a host HWRT acceleration-structure build or copy.
+    pub(crate) fn mark_hwrt_build(&self) {
+        self.had_hwrt_build.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this list recorded any host HWRT acceleration-structure build or copy since reset.
+    pub(crate) fn had_hwrt_build(&self) -> bool {
+        self.had_hwrt_build.load(Ordering::Relaxed)
+    }
+
     /// Something changed in this list that bringing a draw's textures and
     /// buffers up to date depends on: a texture's state, a twin, what was
     /// refreshed.
@@ -6516,7 +6712,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -6562,6 +6758,30 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_inner::<false>(resource, colour, write, None)
+    }
+
+    /// The caller records a full clear immediately after this use. Only
+    /// admit a one-plane, one-subresource depth texture and exact live DSV.
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true>(resource, false, true, Some((texture, view, flags, depth, count)))
+    }
+
+    fn twin_use_inner<const CLEAR: bool>(
+        &self,
+        resource: crate::object::This,
+        colour: bool,
+        write: bool,
+        overwrite: Option<(&ID3D12Resource, Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>, u32, f32, u32)>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -6582,11 +6802,31 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission
+        // nor another copy. Preserve earlier readers and pending writes.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
+        // Preserve the already-current path without evaluating clear
+        // admission. Only a stale or unknown side can avoid a copy.
+        let overwrites = || CLEAR && overwrite.is_some_and(|(texture, view, flags, z, count)| {
+            flags == 1 && count == 0 && (0.0..=1.0).contains(&z)
+                && view.is_some_and(|view| texture.as_raw() == depth.texture.as_raw()
+                    && twin.plane.is_none() && twin.through.is_none()
+                    && full_depth_view(&unsafe { texture.GetDesc() }, view))
+        });
         let copy = match u.behind[side] {
-            Some(behind) => behind,
+            Some(false) => false,
+            Some(true) => !overwrites(),
             None => {
-                u.needs[side] = true;
+                if !overwrites() {
+                    u.needs[side] = true;
+                }
                 false
             }
         };
@@ -6631,6 +6871,12 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_twin_clear_state(&self) -> Vec<([bool; 2], [Option<bool>; 2])> {
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).values()
+            .map(|u| (u.needs, u.behind)).collect()
     }
 
     /// The depth planes used before their pass since the last call.
@@ -7268,6 +7514,53 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+    }
+
+    /// A contiguous resolved occlusion range, with the same individual
+    /// writes and ordering as defer_write, under a single list lock.
+    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
+        Self::append_query_values(&mut self.deferred().writes,dst,what,count);
+    }
+
+    /// The translator has verified adjacent commands and their ranges.
+    /// Preserve each individual deferred write, including overlaps.
+    pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {
+        let mut deferred=self.deferred();
+        // One contiguous copy for a run of singleton entries. Flush before
+        // every wider resolve so overlapping write order is unchanged.
+        let mut singles=[(0usize,crate::queue::Written::Value(0),8usize);64];
+        let mut used=0usize;
+        for (dst,what,count) in ranges {
+            if count==1 {
+                singles[used]=(dst as usize,what,8);
+                used+=1;
+                if used==singles.len() {
+                    deferred.writes.extend_from_slice(&singles);
+                    used=0;
+                }
+            } else {
+                if used!=0 {
+                    deferred.writes.extend_from_slice(&singles[..used]);
+                    used=0;
+                }
+                Self::append_query_values(&mut deferred.writes,dst,what,count);
+            }
+        }
+        if used!=0 {deferred.writes.extend_from_slice(&singles[..used]);}
+    }
+
+    fn append_query_values(writes:&mut Vec<(usize,crate::queue::Written,usize)>,dst:*mut u8,
+        what:crate::queue::Written,count:u32) {
+        if count==1 {
+            writes.push((dst as usize,what,8));
+        } else if count<=8 {
+            let at=dst as usize;
+            let entries:[(usize,crate::queue::Written,usize);8]=
+                std::array::from_fn(|i|(at+i*8,what,8));
+            writes.extend_from_slice(&entries[..count as usize]);
+        } else {
+            writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+        }
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -9032,7 +9325,8 @@ fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
                 space = space.0,
                 support,
                 "HDR: the swap chain cannot present this colour space (it needs an HDR-capable \
-                 surface, e.g. gamescope --hdr-enabled): presented as SDR"
+                 surface, e.g. VICTORY_WAYLAND=1 on an HDR desktop or gamescope --hdr-enabled): \
+                 presented as SDR"
             );
             return;
         }
@@ -9130,6 +9424,7 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .name("victory-meter".into())
             .spawn(move || {
+                crate::cores::pin_background_worker("victory-meter");
                 crate::cores::set_background_priority(true);
                 for lines in from {
                     lines();
@@ -9663,6 +9958,7 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("victory-caption".into())
                 .spawn(|| {
+                    crate::cores::pin_background_worker("victory-caption");
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
@@ -9711,13 +10007,45 @@ mod present_status_tests {
     }
 }
 
+fn blend_mode(
+    target_format: DXGI_FORMAT,
+    hdr_enabled: bool,
+    over_cs: u32,
+    over_format: DXGI_FORMAT,
+) -> crate::compose::BlendMode {
+    if !hdr_enabled {
+        return crate::compose::BlendMode::Sdr;
+    }
+    let over_is_hdr10 = over_cs == crate::queue::COLOR_SPACE_HDR10_PQ
+        || (over_cs == 0 && over_format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    match target_format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            if over_is_hdr10 {
+                crate::compose::BlendMode::Hdr10HdrUi
+            } else {
+                crate::compose::BlendMode::Hdr10SdrUi
+            }
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            if over_cs == crate::queue::COLOR_SPACE_SCRGB_LINEAR
+                || (over_cs == 0 && over_format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+            {
+                crate::compose::BlendMode::Sdr
+            } else {
+                crate::compose::BlendMode::ScRgbSdrUi
+            }
+        }
+        _ => crate::compose::BlendMode::Sdr,
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
+        self.present_planes(texture, state, 0, None, frame)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -9726,12 +10054,13 @@ impl Host {
         &self,
         texture: &ID3D12Resource,
         state: u32,
-        overlay: Option<(&ID3D12Resource, u32)>,
+        scene_cs: u32,
+        overlay: Option<(&ID3D12Resource, u32, u32)>,
         frame: u64,
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let planes = overlay.and_then(|(over, over_state)| {
+        let planes = overlay.and_then(|(over, over_state, over_cs)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
             Some((
@@ -9739,22 +10068,37 @@ impl Host {
                 D3D12_RESOURCE_STATES(over_state as i32),
                 crate::compose::view(&desc)?,
                 crate::compose::view(&over_desc)?,
+                over_cs,
             ))
         });
-        let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
-        } else {
-            let Some(format) = swap_format(desc.Format) else {
+        let format = match swap_format(desc.Format) {
+            Some(format) => format,
+            None if planes.is_some() => DXGI_FORMAT_R8G8B8A8_UNORM,
+            None => {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
                 return None;
-            };
-            format
+            }
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if crate::framegen::proxy_failed()
             && presenter.as_ref().is_some_and(|p| p.framegen.is_some())
         {
+            settle_now(WHY_SYNC);
+            *presenter = None;
+        }
+        // AMD's proxy swap chain caches creation-time image format internally:
+        // resizing in-place across SDR <-> HDR10 leaves the proxy reading 10-bit
+        // frames as 8-bit noise (PengVIn #1957). Recreate it cleanly on format change.
+        if presenter
+            .as_ref()
+            .is_some_and(|p| p.framegen.is_some() && p.format != format)
+        {
+            if let Some(p) = presenter.as_mut() {
+                if let Some(fg) = &mut p.framegen {
+                    fg.disable(&p.swap_chain);
+                }
+            }
             settle_now(WHY_SYNC);
             *presenter = None;
         }
@@ -9777,7 +10121,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, scene_cs, None, frame);
                 }
             }
         }
@@ -9839,12 +10183,21 @@ impl Host {
             };
             match resized {
                 Ok(()) => {
-                    if p.format != format {
+                    let old_format = p.format;
+                    if old_format != format {
                         p.composer = None;
+                        p.direct_composer = None;
+                        p.direct_composer_failed = false;
                     }
                     (p.width, p.height, p.format) = (back_width, back_height, format);
                     p.prev_present_flown = 0;
                     set_hdr_space(&p.swap_chain, format);
+                    if let Some(fg) = &mut p.framegen {
+                        fg.on_format_or_size_changed(&p.swap_chain, back_width, back_height, format);
+                    }
+                    if let Some(fg) = &mut p.direct {
+                        fg.on_format_or_size_changed(&p.swap_chain, back_width, back_height, format);
+                    }
                     tracing::info!(
                         width = back_width,
                         height = back_height,
@@ -9868,7 +10221,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, scene_cs, None, frame);
                 }
             }
         }
@@ -9966,7 +10319,7 @@ impl Host {
                 fg.set_ui(ui.as_ref());
             }
             let planes = planes.filter(|_| ui.is_none());
-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
+            let composed = if let Some((over, over_state, base_fmt, over_fmt, over_cs)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
@@ -9991,6 +10344,7 @@ impl Host {
                     ));
                     list.ResourceBarrier(&pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
+                    let mode = blend_mode(format, hdr(), over_cs, over_fmt);
                     if let Err(err) = composer.record(
                         self,
                         compose_slot,
@@ -9999,12 +10353,13 @@ impl Host {
                         &back,
                         (back_width, back_height),
                         frame_rect,
+                        mode,
                     ) {
                         copy.close();
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes(texture, state_u32, scene_cs, None, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -10014,7 +10369,11 @@ impl Host {
                             width,
                             height,
                             base_format = base_fmt.0,
+                            scene_cs,
                             overlay_format = over_fmt.0,
+                            over_cs,
+                            swap_format = format.0,
+                            blend = ?mode,
                             "display output: compositing two planes (overlay active)"
                         );
                     }
@@ -10288,6 +10647,7 @@ impl Host {
             D3D12_RESOURCE_STATES,
             DXGI_FORMAT,
             DXGI_FORMAT,
+            u32,
         )>,
         desc: &D3D12_RESOURCE_DESC,
         display: [u32; 2],
@@ -10422,7 +10782,7 @@ impl Host {
                 }
                 list.ResourceBarrier(&pre);
                 let drawn = match (scene_over, scene_view) {
-                    (Some((over, _, base, over_format)), _) => composer.record(
+                    (Some((over, _, base, over_format, over_cs)), _) => composer.record(
                         self,
                         slot(0),
                         list,
@@ -10430,6 +10790,7 @@ impl Host {
                         &scene,
                         (display[0], display[1]),
                         rect_t,
+                        blend_mode(*format, hdr(), over_cs, over_format),
                     ),
                     (None, Some(view)) => composer.resample(
                         self,
@@ -10439,6 +10800,7 @@ impl Host {
                         &scene,
                         (display[0], display[1]),
                         rect_t,
+                        false,
                     ),
                     (None, None) => Err(windows::core::Error::empty()),
                 };
@@ -10476,6 +10838,7 @@ impl Host {
                 transition(&gen_back, present, target),
                 transition(&real, real_state, target),
             ]);
+            let ui_mode = blend_mode(fmt, hdr(), 0, fmt);
             let composed = [(&generated, &gen_back, slot(2)), (&scene, &real, slot(3))]
                 .into_iter()
                 .try_for_each(|(from, to, at)| {
@@ -10487,6 +10850,7 @@ impl Host {
                         to,
                         (display[0], display[1]),
                         full,
+                        ui_mode,
                     )
                 });
             list.ResourceBarrier(&[
@@ -10730,7 +11094,13 @@ impl Host {
                 ..desc
             };
             let proxy = if !crate::framegen::direct() {
-                crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &desc)
+                crate::framegen::Presentation::create(
+                    &factory,
+                    &self.device,
+                    &self.queue,
+                    hwnd,
+                    &desc,
+                )
             } else {
                 None
             };
@@ -11881,6 +12251,39 @@ mod batch {
         assert_eq!(ram_idle_for_pressure(Some(16 * gib), true), 5_000);
         // Very low physical RAM (< 2 GiB) keeps its tighter 2s limit.
         assert_eq!(ram_idle_for_pressure(Some(gib), true), 2_000);
+    }
+
+    #[test]
+    fn shared_memory_pressure_threshold_accounts_for_um_gtt_occupancy() {
+        use super::shared_memory_pressed_for;
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Without UM: 80% threshold (7.8 GiB / 8 GiB is pressed).
+        assert!(!shared_memory_pressed_for(Some([8 * gib, 6 * gib, 8 * gib, 6 * gib]), false));
+        assert!(shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_805 * mib]),
+            false
+        ));
+        // With UM active: 96% threshold (~95.3% baseline UM GTT is not pressed, >= 96% is).
+        assert!(!shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_805 * mib]),
+            true
+        ));
+        assert!(shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_865 * mib]),
+            true
+        ));
+        // With UM active on 32+ GiB hosts (shared budget > 10 GiB): keep 80% guard.
+        assert!(!shared_memory_pressed_for(
+            Some([20 * gib, 10 * gib, 15 * gib, 11 * gib]),
+            true
+        ));
+        assert!(shared_memory_pressed_for(
+            Some([20 * gib, 10 * gib, 15 * gib, 12 * gib]),
+            true
+        ));
+        assert!(!shared_memory_pressed_for(None, true));
+        assert!(!shared_memory_pressed_for(Some([8 * gib, 6 * gib, 0, 8 * gib]), true));
     }
 
     #[test]

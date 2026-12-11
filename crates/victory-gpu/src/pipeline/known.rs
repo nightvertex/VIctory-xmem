@@ -414,6 +414,8 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
                 .any(|shader| {
                     victory_shader::emit::shadow_mask::applies_to_hash(&shader[1..])
                         || victory_shader::emit::write_pages::applies_to_hash(&shader[1..])
+                        || victory_shader::emit::cascade_tiles::applies_to_hash(&shader[1..])
+                        || victory_shader::emit::hwrt_callbacks::applies_to_hash(&shader[1..])
                 })
         {
             revised.insert(n);
@@ -666,6 +668,16 @@ pub fn prepare_start() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bundled seed list of early-used pipeline keys (boot + title + downtown).
+pub fn seed_early_text() -> &'static str {
+    super::library::SEED_EARLY
+}
+
+/// Starts the low-priority background `.pso` preloader for live gameplay runs.
+pub fn start_preload() {
+    super::prepared::start_preload();
+}
+
 // Bump when lowering an unchanged graphics recipe or shader binding layout
 // would produce a different D3D12 pipeline descriptor/root signature. A
 // renderer rebuild, display size and logging are not native PSO inputs.
@@ -688,6 +700,7 @@ pub fn fingerprint() -> String {
             u8::from(true),
             u8::from(victory_shader::emit::ray_probe::enabled()),
             u8::from(true),
+            u8::from(super::host::preclamped_heap_enabled()),
         ]);
     }
     h.finalize().to_hex()[..16].to_owned()

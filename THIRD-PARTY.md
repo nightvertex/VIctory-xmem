@@ -37,10 +37,30 @@ GTA VI NativeDB from ScriptHook VI
 `sdk/inc/natives.h`. The MIT text above covers ViceHook's own code; the
 database is attributed here separately.
 
+## PengVIn
+
+Several fixes and optimizations in VIctory-xmem are ported from
+[PengVIn](https://github.com/lobomfz/PengVIn) (GPL-3.0-or-later):
+
+- **In-place weather schedule fix (`VICTORY_WEATHER=fix`, `crates/victory-loader/src/weather.rs`):**
+  ported from PengVIn PR `#1209` (`5f1a28797`, `crates/pengvin-loader/src/weather.rs`),
+  which builds on leads and title RVAs from `sov87/larp-weather-fix` (`4a675df`, GPL-3.0-or-later).
+- **Pool 2 + transient page budget expansion & even render-size clamp (`crates/victory-loader/src/pool_sizes.rs`, `resolution.rs`, `near.rs`):**
+  ported from PengVIn PRs `#1802` (`c3cb69085`), `#1772` (`ac79247f0`, `ac621102b`, `95231517e`), and `#1374` (`f92e14a69`).
+- **FSR 4 pre-exposure scale (`crates/victory-hle/src/modules/fidelityfx.rs`):**
+  ported from PengVIn PR `#1378` (`c56a53e7e`, `5ace38df1`, `40bdd0c30`).
+- **FrameGen HDR swapchain resize & proxy recreation (`crates/victory-gpu/src/framegen.rs`, `host.rs`):**
+  ported from PengVIn PR `#1957` (`1acbb7452`).
+- **Early pipeline warming, crash-poison tracking, `.pso` RAM preloader, and RSS-gated heavy compiles (`apps/victory/src/warm.rs`, `crates/victory-gpu/src/pipeline/{prepared.rs,make.rs,library.rs}`, `run.sh`):**
+  adapted from PengVIn PRs `#1896` (`4fa060ed0`), `#1982` (`d6777fd9a`), `#1562` (`9e8646001..06986b7e9`), and `#1179` (`bbb36c134`).
+- **Indirect batch record limits (`crates/victory-gpu/src/indirect.rs`, `indirect/batch.rs`) and `radv_gfx12_hiz_wa=partial` (`run.sh`):**
+  adapted from PengVIn PR `#1976` (`fdba55b68` / `2d803c155`) and commit `f0370ca6d`.
+
 ## Varied weather
 
-`crates/victory-loader/src/weather.rs` adapts Darner's GPL-3.0 weather module
+`crates/victory-loader/src/weather.rs` also retains Darner's GPL-3.0 weather module
 (<https://github.com/tyr0nsur/Darner/blob/bd9631f6f85b56dd69a0a4f77074162e67ec26cf/crates/darner-loader/src/weather.rs>), credited there to TrustNo1 / Darner,
 CNF-Larp and ZiZc3's VI-Patch (<https://github.com/ZiZc3/VI-Patch>).
-The six instruction rewrites and their weather arithmetic are retained;
-XMEM adds its configuration, benchmark exclusion and explicit rollback checks.
+The six instruction rewrites and their weather arithmetic are retained under
+`VICTORY_WEATHER=varied`; XMEM adds its configuration, benchmark exclusion and
+explicit rollback checks.

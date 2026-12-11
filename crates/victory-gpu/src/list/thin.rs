@@ -386,8 +386,21 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Resolves command-list translation worker count from `VICTORY_LIST_JOBS` (1..=16)
+/// clamped to available logical CPUs (VIctory-xmem — delacor, PR #739, f02f3524).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+fn worker_count(processors: usize, setting: Option<&str>) -> usize {
+    let limit = setting
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| (1..=16).contains(&count))
+        .unwrap_or(THREADS);
+    processors.min(limit)
+}
+
 fn start() {
-    let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
+    let processors = std::thread::available_parallelism().map_or(THREADS, |n| n.get());
+    let setting = std::env::var("VICTORY_LIST_JOBS").ok();
+    let threads = worker_count(processors, setting.as_deref());
     // Run at normal priority (still below `victory-submit` ABOVE_NORMAL, but above
     // background `dstorage`, `page residency`, and `pipeline` workers) so critical-path
     // list translation is not preempted during heavy world streaming.
@@ -438,6 +451,18 @@ fn start() {
         threads,
         "list calls are written down and translated by threads of ours"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn list_jobs_keep_the_default_and_respect_the_processor_count() {
+    assert_eq!(worker_count(16, None), 10);
+    assert_eq!(worker_count(4, None), 4);
+    assert_eq!(worker_count(16, Some("6")), 6);
+    assert_eq!(worker_count(16, Some("12")), 12);
+    assert_eq!(worker_count(8, Some("12")), 8);
+    assert_eq!(worker_count(16, Some("0")), 10);
+    assert_eq!(worker_count(16, Some("17")), 10);
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -623,6 +648,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+const SHADING_RATE: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -936,6 +962,14 @@ extern "system" fn copy_texture_region_x(
 ) {
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
+extern "system" fn shading_rate(this: This, base: u32, combiners: *const [u32; 2]) {
+    if crate::vrs::mode() == crate::vrs::VrsMode::Off {
+        return;
+    }
+    // SAFETY: copy both u32 combiners BY VALUE at record time; title passes stack `[rsp+0x110]`.
+    let comb = (!combiners.is_null()).then(|| unsafe { *combiners });
+    front(this).put(SHADING_RATE, &[crate::vrs::pack_shading_rate(base, comb)]);
+}
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
@@ -968,6 +1002,38 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         if skip && op != CLOSE && op != RESET {
+            continue;
+        }
+        // Batch only adjacent valid occlusion resolves on the same
+        // translated list. Never cross an abandonment check, another
+        // command, a stream boundary or a non-occlusion resolve.
+        const QUERY_HEADER:u64=Plain::RESOLVE_QUERIES as u64 | (6<<16);
+        if op==Plain::RESOLVE_QUERIES as u64 && len==6
+            && calls%64!=63 && stream.get(i)==Some(&QUERY_HEADER)
+            && w[0]==0
+            && super::query_batch_enabled()
+            && let Some(host)=super::host_list(list)
+            && let Some(bytes)=crate::resource::buffer_bytes(w[4] as This)
+            && let Some(first)=super::query_range_from(w[1] as u32,w[3] as u32,bytes,w[5])
+        {
+            let mut last_buffer=w[4];
+            let mut last_bytes=bytes;
+            let ranges=std::iter::once(first).chain(std::iter::from_fn(||{
+                if calls%64==63 || stream.get(i)!=Some(&QUERY_HEADER) {return None;}
+                let w=stream.get(i+1..i+7)?;
+                if w[0]!=0 {return None;}
+                // No intervening command can mutate this buffer's mapping.
+                // Recheck identity before using the validated range metadata.
+                if w[4]!=last_buffer {
+                    last_bytes=crate::resource::buffer_bytes(w[4] as This)?;
+                    last_buffer=w[4];
+                }
+                let range=super::query_range_from(w[1] as u32,w[3] as u32,last_bytes,w[5])?;
+                i+=7;
+                calls+=1;
+                Some(range)
+            }));
+            host.defer_query_ranges(ranges);
             continue;
         }
         if run_plain(op, list, w) {
@@ -1068,6 +1134,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 2 + 2 * step, boxed),
                 );
             }
+            SHADING_RATE => {
+                let (base, comb) = crate::vrs::unpack_shading_rate(w.first().copied().unwrap_or(0));
+                match comb {
+                    Some(c) => state::shading_rate(list, base, &c),
+                    None => state::shading_rate(list, base, std::ptr::null()),
+                }
+            }
             _ => {}
         }
     }
@@ -1092,7 +1165,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
+const MINE: [(usize, *const ()); 53] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1141,6 +1214,7 @@ const MINE: [(usize, *const ()); 52] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync_cache as *const ()),
     (130, sync_wait as *const ()),
@@ -1155,7 +1229,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

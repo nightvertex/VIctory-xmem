@@ -3,8 +3,9 @@
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
 /// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster) and its core (which two of them may share).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// class (higher is faster), its core (which two of them may share), and its
+/// logical processor index within group 0.
+fn cpu_sets_with_processors() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
     };
@@ -42,11 +43,25 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+            sets.push((
+                set.Id,
+                set.EfficiencyClass,
+                set.CoreIndex,
+                set.LogicalProcessorIndex,
+            ));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster) and its core (which two of them may share).
+fn cpu_sets() -> Vec<(u32, u8, u8)> {
+    cpu_sets_with_processors()
+        .into_iter()
+        .map(|(id, class, core, _)| (id, class, core))
+        .collect()
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
@@ -187,6 +202,7 @@ fn fast_sets(sets: &[(u32, u8, u8)]) -> Vec<u32> {
 /// selection of processors is a preference the scheduler keeps unless nothing
 /// of it is free.) The title's threads are not asked for.
 pub(crate) fn keep_on_fast_cores(what: &str) {
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, SetThreadSelectedCpuSets, THREAD_SET_LIMITED_INFORMATION,
     };
@@ -199,20 +215,128 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     if fast.is_empty() {
         return;
     }
-    // SAFETY: our own thread; the handle stays open.
+    // SAFETY: our own thread handle, closed immediately after setting CPU sets.
     let thread = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, GetCurrentThreadId()) };
     if thread.is_null() {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
         return;
     }
-    // SAFETY: a handle kept open, and the system's own set ids.
-    unsafe { SetThreadSelectedCpuSets(thread, fast.as_ptr(), fast.len() as u32) };
+    // SAFETY: a valid thread handle and the system's own set ids.
+    unsafe {
+        SetThreadSelectedCpuSets(thread, fast.as_ptr(), fast.len() as u32);
+        CloseHandle(thread);
+    }
     tracing::info!(
         what,
         fast = fast.len(),
         of,
         "the thread is kept on the fast cores"
     );
+}
+
+/// Computes the group-0 affinity mask of secondary cores (non-V-Cache CCD on
+/// dual-CCD X3D or E-cores on hybrid P/E CPUs) given processor sets
+/// `(id, efficiency_class, core_index, logical_processor)`, per-set L3 sizes,
+/// and the process's allowed affinity mask. Returns `None` on uniform CPUs or
+/// when no secondary processors are permitted by `allowed`.
+fn secondary_mask(
+    sets: &[(u32, u8, u8, u8)],
+    l3: &[(u32, u32)],
+    allowed: u64,
+) -> Option<usize> {
+    let basic: Vec<(u32, u8, u8)> = sets
+        .iter()
+        .map(|&(id, class, core, _)| (id, class, core))
+        .collect();
+    let fast = {
+        let by_class = fast_by_class(&basic);
+        if !by_class.is_empty() {
+            by_class
+        } else {
+            fast_by_cache(&basic, l3)
+        }
+    };
+    if fast.is_empty() {
+        return None;
+    }
+    let mut fast_mask = 0u64;
+    for &(id, _, _, lp) in sets {
+        if usize::from(lp) < usize::BITS as usize && fast.contains(&id) {
+            fast_mask |= 1u64 << lp;
+        }
+    }
+    let secondary = allowed & !fast_mask;
+    if secondary == 0 || secondary == allowed {
+        return None;
+    }
+    usize::try_from(secondary).ok()
+}
+
+/// Pins a background worker thread (I/O, decompression, audio decode, cache
+/// persistence, telemetry) onto secondary cores (non-V-Cache CCD or E-cores) on
+/// heterogeneous CPUs using `SetThreadAffinityMask` (which maps directly to
+/// `sched_setaffinity` under Wine as well as native Windows).
+///
+/// No-op on uniform CPUs (e.g. single-CCD 7800X3D/9800X3D, uniform dual-CCD
+/// 9950X) or when `VICTORY_CORES=free`. Never call this on frame-critical or
+/// hot-lock threads (`victory-submit`, `relay`, `texture pass`, `um-demand`,
+/// `dsp`, `jobs`).
+pub fn pin_background_worker(what: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask, SetThreadAffinityMask,
+    };
+    static SECONDARY: std::sync::OnceLock<Option<(usize, u32, usize)>> = std::sync::OnceLock::new();
+    let target = *SECONDARY.get_or_init(|| {
+        if std::env::var("VICTORY_CORES")
+            .ok()
+            .is_some_and(|v| v.trim() == "free")
+        {
+            return None;
+        }
+        let (mut allowed, mut system) = (0usize, 0usize);
+        // SAFETY: querying our own process affinity mask into stack variables.
+        if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 {
+            return None;
+        }
+        let sets = cpu_sets_with_processors();
+        let l3 = l3_of_sets();
+        let mask = secondary_mask(&sets, &l3, allowed as u64)?;
+        let count = mask.count_ones();
+        let of = sets.len();
+        tracing::info!(
+            secondary = count,
+            of,
+            mask = format_args!("{mask:#x}"),
+            "secondary cores detected; background workers pinned off primary CCD/P-cores"
+        );
+        Some((mask, count, of))
+    });
+    let Some((mask, secondary, of)) = target else {
+        return;
+    };
+    // SAFETY: adjusts only the calling thread's affinity to a subset of the
+    // process's allowed processors.
+    let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
+    if prev == 0 {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                what,
+                mask = format_args!("{mask:#x}"),
+                error = %std::io::Error::last_os_error(),
+                "background worker could not be pinned to secondary cores"
+            );
+        }
+    } else {
+        tracing::debug!(
+            what,
+            secondary,
+            of,
+            mask = format_args!("{mask:#x}"),
+            "background worker pinned to secondary cores"
+        );
+    }
 }
 
 /// Lowers the calling thread's scheduling priority for background work so it
@@ -306,5 +430,57 @@ mod tests {
             .chain((16..24).map(|n| (n, 0, n as u8)))
             .collect();
         assert_eq!(fast_sets(&sets), (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn secondary_mask_pins_only_on_heterogeneous_topologies() {
+        // Dual-CCD X3D (9950X3D: 0..15 have 96 MB L3, 16..31 have 32 MB L3).
+        let sets: Vec<(u32, u8, u8, u8)> = (0..32u32)
+            .map(|i| (256 + i, 0, (i / 2) as u8, i as u8))
+            .collect();
+        let l3: Vec<(u32, u32)> = (0..32u32)
+            .map(|i| (256 + i, if i < 16 { 96 * MB } else { 32 * MB }))
+            .collect();
+        let all32 = (1u64 << 32) - 1;
+        assert_eq!(
+            secondary_mask(&sets, &l3, all32),
+            Some(0xFFFF_0000usize)
+        );
+        // Reversed CCD layout (V-Cache on CCD1: 16..31).
+        let flipped: Vec<(u32, u32)> = (0..32u32)
+            .map(|i| (256 + i, if i < 16 { 32 * MB } else { 96 * MB }))
+            .collect();
+        assert_eq!(
+            secondary_mask(&sets, &flipped, all32),
+            Some(0x0000_FFFFusize)
+        );
+        // Process already restricted to V-Cache CCD: no secondary cores allowed.
+        assert_eq!(secondary_mask(&sets, &l3, 0x0000_FFFF), None);
+
+        // Hybrid Intel P/E (16 P logical CPUs class 1 + 8 E logical CPUs class 0).
+        let hybrid: Vec<(u32, u8, u8, u8)> = (0..16u32)
+            .map(|i| (256 + i, 1, (i / 2) as u8, i as u8))
+            .chain((16..24u32).map(|i| (256 + i, 0, i as u8, i as u8)))
+            .collect();
+        assert_eq!(
+            secondary_mask(&hybrid, &[], (1u64 << 24) - 1),
+            Some(0x00FF_0000usize)
+        );
+
+        // Uniform single-CCD (7800X3D/9800X3D): returns None.
+        let single: Vec<(u32, u8, u8, u8)> = (0..16u32)
+            .map(|i| (256 + i, 0, (i / 2) as u8, i as u8))
+            .collect();
+        let single_l3: Vec<(u32, u32)> = (0..16u32).map(|i| (256 + i, 96 * MB)).collect();
+        assert_eq!(secondary_mask(&single, &single_l3, 0xFFFF), None);
+
+        // Uniform dual-CCD (9950X): returns None.
+        let even_l3: Vec<(u32, u32)> = (0..32u32).map(|i| (256 + i, 32 * MB)).collect();
+        assert_eq!(secondary_mask(&sets, &even_l3, all32), None);
+
+        // Live call on a fresh thread is safe on any host topology.
+        std::thread::spawn(|| pin_background_worker("test"))
+            .join()
+            .unwrap();
     }
 }

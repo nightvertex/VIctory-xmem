@@ -1,8 +1,9 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
-//! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile, or
-//! asks for it at the title's own sizes on any profile (`VICTORY_FSR_HOST=1`).
-//! Otherwise the title's own console DLLs serve it.
+//! host's PC build of it (`VICTORY_FIDELITYFX_DIR`) or Intel XeSS
+//! (`VICTORY_XESS_DIR`) on the host GPU when the user selects a 4K FSR / XeSS
+//! profile, or asks for it at the title's own sizes on any profile
+//! (`VICTORY_FSR_HOST=1` / `VICTORY_XESS_HOST=1`). Otherwise the title's own
+//! console DLLs serve it.
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
 //! over chains of descriptions, each starting with a type id and the next
@@ -36,40 +37,40 @@ use crate::{HleModule, hle_export};
 const DLL: &str = "amd_fidelityfx_upscaler_dx12.dll";
 
 // Return codes.
-const OK: u32 = 0;
-const UNKNOWN_TYPE: u32 = 2;
-const NO_PROVIDER: u32 = 4;
-const PARAMETER: u32 = 6;
+pub(super) const OK: u32 = 0;
+pub(super) const UNKNOWN_TYPE: u32 = 2;
+pub(super) const NO_PROVIDER: u32 = 4;
+pub(super) const PARAMETER: u32 = 6;
 
 // Description types.
-const CREATE_UPSCALE: u64 = 0x1_0000;
-const DISPATCH_UPSCALE: u64 = 0x1_0001;
+pub(super) const CREATE_UPSCALE: u64 = 0x1_0000;
+pub(super) const DISPATCH_UPSCALE: u64 = 0x1_0001;
 const CONSOLE_BACKEND: u64 = 0x100_0002;
 const HOST_BACKEND: u64 = 2;
-const GET_VERSIONS: u64 = 4;
+pub(super) const GET_VERSIONS: u64 = 4;
 const OVERRIDE_VERSION: u64 = 5;
-const GET_PROVIDER_VERSION: u64 = 6;
-const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
-const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
+pub(super) const GET_PROVIDER_VERSION: u64 = 6;
+pub(super) const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
+pub(super) const GET_RENDER_RESOLUTION: u64 = 0x1_0003;
 const DISPLAY_RESOLUTION_MOTION_VECTORS: u32 = 1 << 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Header {
-    kind: u64,
-    next: *mut Header,
+pub(super) struct Header {
+    pub(super) kind: u64,
+    pub(super) next: *mut Header,
 }
 
 /// An upscaler context: flags, largest render and output sizes, a message
 /// callback.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CreateUpscale {
-    header: Header,
-    flags: u32,
-    max_render: [u32; 2],
-    max_output: [u32; 2],
-    message: usize,
+pub(super) struct CreateUpscale {
+    pub(super) header: Header,
+    pub(super) flags: u32,
+    pub(super) max_render: [u32; 2],
+    pub(super) max_output: [u32; 2],
+    pub(super) message: usize,
 }
 
 /// The backend description: a device.
@@ -83,10 +84,10 @@ struct Backend {
 /// and the state it is in.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Resource {
-    resource: *mut c_void,
-    description: [u32; 8],
-    state: u32,
+pub(super) struct Resource {
+    pub(super) resource: *mut c_void,
+    pub(super) description: [u32; 8],
+    pub(super) state: u32,
 }
 
 /// One upscaling: the command list, then colour, depth, motion vectors,
@@ -95,15 +96,15 @@ struct Resource {
 /// camera and flags, which pass through.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DispatchUpscale {
-    header: Header,
-    list: *mut c_void,
-    resources: [Resource; 7],
-    jitter: [f32; 2],
-    motion_scale: [f32; 2],
-    render_size: [u32; 2],
-    upscale_size: [u32; 2],
-    settings: [u32; 10],
+pub(super) struct DispatchUpscale {
+    pub(super) header: Header,
+    pub(super) list: *mut c_void,
+    pub(super) resources: [Resource; 7],
+    pub(super) jitter: [f32; 2],
+    pub(super) motion_scale: [f32; 2],
+    pub(super) render_size: [u32; 2],
+    pub(super) upscale_size: [u32; 2],
+    pub(super) settings: [u32; 10],
 }
 
 const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
@@ -113,31 +114,31 @@ const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 /// The versions a backend offers: count in and out, ids, names.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct GetVersions {
-    header: Header,
-    create_kind: u64,
-    device: *mut c_void,
-    count: *mut u64,
-    ids: *mut u64,
-    names: *mut *const c_char,
+pub(super) struct GetVersions {
+    pub(super) header: Header,
+    pub(super) create_kind: u64,
+    pub(super) device: *mut c_void,
+    pub(super) count: *mut u64,
+    pub(super) ids: *mut u64,
+    pub(super) names: *mut *const c_char,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct MemoryUsageWithDevice {
-    header: Header,
-    device: *mut c_void,
-    max_render: [u32; 2],
-    max_output: [u32; 2],
-    flags: u32,
-    usage: *mut c_void,
+pub(super) struct MemoryUsageWithDevice {
+    pub(super) header: Header,
+    pub(super) device: *mut c_void,
+    pub(super) max_render: [u32; 2],
+    pub(super) max_output: [u32; 2],
+    pub(super) flags: u32,
+    pub(super) usage: *mut c_void,
 }
 
 #[repr(C)]
-struct ProviderVersion {
-    header: Header,
-    id: u64,
-    name: *const c_char,
+pub(super) struct ProviderVersion {
+    pub(super) header: Header,
+    pub(super) id: u64,
+    pub(super) name: *const c_char,
 }
 
 #[repr(C)]
@@ -162,7 +163,7 @@ struct Host {
     provider_id: u64,
 }
 
-struct Library(windows_sys::Win32::Foundation::HMODULE);
+pub(super) struct Library(pub(super) windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
     fn drop(&mut self) {
@@ -178,7 +179,12 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
-static HOST: OnceLock<Host> = OnceLock::new();
+enum Provider {
+    Amd(Host),
+    Xess(super::xess::Host),
+}
+
+static PROVIDER: OnceLock<Provider> = OnceLock::new();
 struct Context {
     // Serializes recording and destruction for this particular temporal history.
     live: Mutex<bool>,
@@ -207,7 +213,7 @@ fn fits(extent: [u32; 2], maximum: [u32; 2]) -> bool {
     extent[0] != 0 && extent[1] != 0 && extent[0] <= maximum[0] && extent[1] <= maximum[1]
 }
 
-fn dispatch_output(
+pub(super) fn dispatch_output(
     render: [u32; 2],
     output: [u32; 2],
     max_render: [u32; 2],
@@ -217,7 +223,12 @@ fn dispatch_output(
     (fits(render, max_render) && fits(output, max_output) && fits(render, output)).then_some(output)
 }
 
-fn minimum_extent(index: usize, flags: u32, render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+pub(super) fn minimum_extent(
+    index: usize,
+    flags: u32,
+    render: [u32; 2],
+    output: [u32; 2],
+) -> [u32; 2] {
     match index {
         6 => output,
         2 if flags & DISPLAY_RESOLUTION_MOTION_VECTORS != 0 => output,
@@ -233,13 +244,26 @@ macro_rules! once {
     }};
 }
 
-/// Select the PC provider before the title's import registry is initialized.
+/// Select the PC AMD FidelityFX provider before the title's import registry is initialized.
 pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     let (host, version) = load(dir)?;
-    HOST.set(host)
+    PROVIDER
+        .set(Provider::Amd(host))
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     victory_gpu::external::set_upscaler_version(version.clone());
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    Ok(())
+}
+
+/// Select Intel XeSS (`libxess.dll` in `dir`) as the host upscaler provider
+/// before the title's import registry is initialized.
+pub fn use_xess_dir(dir: &Path) -> Result<(), String> {
+    let (host, version) = super::xess::load(dir)?;
+    PROVIDER
+        .set(Provider::Xess(host))
+        .map_err(|_| String::from("FidelityFX provider already initialized"))?;
+    victory_gpu::external::set_upscaler_version(version.clone());
+    tracing::info!(folder = %dir.display(), version, "FidelityFX: selected Intel XeSS upscaler");
     Ok(())
 }
 
@@ -255,9 +279,10 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
     victory_gpu::external::set_camera_source(source);
 }
 
-/// Whether the host's FidelityFX serves the title's.
+/// Whether a host upscaler provider (AMD FSR or Intel XeSS) serves the title's
+/// FidelityFX imports.
 pub(crate) fn serving() -> bool {
-    HOST.get().is_some()
+    PROVIDER.get().is_some()
 }
 
 fn load(dir: &Path) -> Result<(Host, String), String> {
@@ -389,8 +414,8 @@ fn link(upscale: &mut CreateUpscale, backend: &mut Backend) {
 
 const FFX_STATE_UNORDERED_ACCESS: u32 = 0x2;
 const FFX_STATE_COMPUTE_READ: u32 = 0x4;
-const HOST_UNORDERED_ACCESS: u32 = 0x8;
-const HOST_COMPUTE_READ: u32 = 0x40;
+pub(super) const HOST_UNORDERED_ACCESS: u32 = 0x8;
+pub(super) const HOST_COMPUTE_READ: u32 = 0x40;
 
 fn parse_sharpness(raw: Option<&str>) -> f32 {
     raw.and_then(|v| v.trim().parse::<f32>().ok())
@@ -412,7 +437,7 @@ fn fsr_sharpness() -> f32 {
 /// A FidelityFX resource state as the host resource state it means (as the
 /// PC backend reads it); `None` for generic read and indirect arguments,
 /// which a host texture cannot be in.
-fn host_state(state: u32) -> Option<u32> {
+pub(super) fn host_state(state: u32) -> Option<u32> {
     Some(match state {
         0x1 | 0x80 => 0,  // common, present
         0x2 => 0x8,       // unordered access
@@ -432,8 +457,10 @@ extern "C" fn ffxCreateContext(
     desc: *mut Header,
     memory: *const c_void,
 ) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+    let host = match PROVIDER.get() {
+        Some(Provider::Amd(host)) => host,
+        Some(Provider::Xess(host)) => return super::xess::create_context(host, context, desc),
+        None => return NO_PROVIDER,
     };
     if context.is_null() || desc.is_null() {
         return PARAMETER;
@@ -525,8 +552,10 @@ extern "C" fn ffxCreateContext(
 }
 
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+    let host = match PROVIDER.get() {
+        Some(Provider::Amd(host)) => host,
+        Some(Provider::Xess(host)) => return super::xess::destroy_context(host, context),
+        None => return NO_PROVIDER,
     };
     if context.is_null() {
         return PARAMETER;
@@ -563,14 +592,19 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    // SAFETY: the title passes its context and descriptions.
-    HOST.get()
-        .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
+    match PROVIDER.get() {
+        // SAFETY: the title passes its context and descriptions.
+        Some(Provider::Amd(h)) => unsafe { (h.configure)(context, desc) },
+        Some(Provider::Xess(_)) => super::xess::configure(desc),
+        None => NO_PROVIDER,
+    }
 }
 
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+    let host = match PROVIDER.get() {
+        Some(Provider::Amd(host)) => host,
+        Some(Provider::Xess(host)) => return super::xess::query(host, context, desc),
+        None => return NO_PROVIDER,
     };
     if desc.is_null() {
         return PARAMETER;
@@ -601,8 +635,10 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
-    let Some(host) = HOST.get() else {
-        return NO_PROVIDER;
+    let host = match PROVIDER.get() {
+        Some(Provider::Amd(host)) => host,
+        Some(Provider::Xess(host)) => return super::xess::dispatch(host, context, desc),
+        None => return NO_PROVIDER,
     };
     if desc.is_null() {
         return PARAMETER;
@@ -778,6 +814,10 @@ fn record_dispatch(
         dispatch.settings[0] = 1;
         dispatch.settings[1] = sharpness.to_bits();
     }
+    let has_exposure = !dispatch.resources[3].resource.is_null();
+    let title_pre_exposure = f32::from_bits(dispatch.settings[3]);
+    let pre_exposure = effective_pre_exposure(title_pre_exposure, has_exposure);
+    dispatch.settings[3] = pre_exposure.to_bits();
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
@@ -794,6 +834,7 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                exposure = has_exposure, title_pre_exposure, pre_exposure,
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {
@@ -806,7 +847,33 @@ fn record_dispatch(
     code
 }
 
-fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+/// `2^10`: the title's exposure writer subtracts 10.0 EV before `v_exp_f32`,
+/// so `colour_p50 * exposure.r` stays near `2^-10` (`PengVIn #1378`).
+const TITLE_EXPOSURE_EV_OFFSET: f32 = 1024.0;
+
+/// FidelityFX's `ComputeAutoExposureFromLavg` aims `(colour / pre_exposure) * exposure` at `1 / 9.6`.
+const FFX_EXPOSED_COLOUR_DIVISOR: f32 = 9.6;
+
+/// Scale on `pre_exposure` for the title's 1x1 exposure texture: restores the
+/// exposed colour to FSR's range while its final multiply keeps output brightness.
+const TITLE_EXPOSURE_PRE_SCALE: f32 = FFX_EXPOSED_COLOUR_DIVISOR / TITLE_EXPOSURE_EV_OFFSET;
+
+fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -> f32 {
+    if !has_exposure_texture {
+        return title_pre_exposure;
+    }
+    let base = if title_pre_exposure.is_finite() && title_pre_exposure > 0.0 {
+        title_pre_exposure
+    } else {
+        1.0
+    };
+    base * TITLE_EXPOSURE_PRE_SCALE
+}
+
+pub(super) fn frame_inputs(
+    d: &DispatchUpscale,
+    flags: u32,
+) -> victory_gpu::external::FrameInputs {
     let f = |i: usize| f32::from_bits(d.settings[i]);
     victory_gpu::external::FrameInputs {
         render: d.render_size,
@@ -950,5 +1017,23 @@ mod tests {
         assert_eq!(parse_sharpness(Some("NaN")), 0.0);
         assert_eq!(parse_sharpness(Some("0.4")), 0.4);
         assert_eq!(parse_sharpness(Some("2.5")), 1.0);
+    }
+
+    #[test]
+    fn pre_exposure_scales_only_when_exposure_texture_is_bound() {
+        // Without a bound exposure texture, the title's pre_exposure passes through unchanged.
+        assert_eq!(effective_pre_exposure(0.0, false), 0.0);
+        assert_eq!(effective_pre_exposure(1.0, false), 1.0);
+        assert_eq!(effective_pre_exposure(2.5, false), 2.5);
+
+        // With a bound 1x1 exposure texture, non-positive/non-finite defaults to 1.0 * (9.6 / 1024.0),
+        // and positive values scale proportionally.
+        let expected_unit = 9.6_f32 / 1024.0_f32;
+        assert_eq!(effective_pre_exposure(0.0, true), expected_unit);
+        assert_eq!(effective_pre_exposure(-1.0, true), expected_unit);
+        assert_eq!(effective_pre_exposure(f32::NAN, true), expected_unit);
+        assert_eq!(effective_pre_exposure(f32::INFINITY, true), expected_unit);
+        assert_eq!(effective_pre_exposure(1.0, true), expected_unit);
+        assert_eq!(effective_pre_exposure(2.0, true), 2.0 * expected_unit);
     }
 }
