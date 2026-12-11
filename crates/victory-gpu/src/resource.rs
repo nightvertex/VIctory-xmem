@@ -5865,10 +5865,180 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
         .map(|held| (held.first, held.hash))
 }
 
+/// Whether a placed texture view at `address`, of a texture described by
+/// `desc` (as words), names no texture (`VICTORY_ODD_VIEWS`, `3` by
+/// default; `0`: none): with `1`, an address whose low byte is not zero;
+/// with `2`, also an address that is a bare 4 GiB boundary from 4 to
+/// 128 GiB (0xc00000000, 0xe00000000, 0x1000000000); with `3`, an address
+/// with a low byte, and of the boundaries only an R9G9B9E5 view's where no
+/// texture the host writes starts.
+///
+/// The console's texture descriptors hold a base address in units of 256
+/// bytes, and every console layout here is aligned to 0x100 or more, so no
+/// texture starts at an address with a low byte. The title writes such views
+/// all the same, and they are two small numbers where the address goes:
+/// 0xe00000003, 0xe00000005, 0x1000000009 (in two runs such were the only
+/// texture addresses with a low byte: 7 of 1,104 and 8 of 866). Taken as
+/// addresses they land on the first bytes of the title's card heap, where
+/// the card writes buffers every frame: each landing of those writes made
+/// the slot due for an upload, which waited for the flights and read 6.6 MB
+/// of the card's memory (11-25 ms, 15 a second in bursts). With the switch
+/// such a view is no texture, as one the host cannot make: nothing is read,
+/// and the slot shows what `crate::descriptor::host` gives such a slot
+/// (`null_for`): the grey neutral texture for a 2D colour view or an array's
+/// (a 1706x960 R9G9B9E5 view reads 0.5, not zero), a null of its kind, which
+/// reads zeros, for the others (1D, 3D, cubes, integer and depth formats;
+/// also a view whose description is of a texture the host renders to or
+/// writes: `standin_target`).
+///
+/// Value 2 rests on what the runs showed, not on the encoding: the numbers
+/// are a high word of 8, 12, 13, 14 or 16 and a low word of 0 to 11, and 0 is
+/// one of those low words. The same shapes come with it and with odd ones
+/// (the 1706x960 R9G9B9E5 view at 0xe00000000, 0xe00000003, 0xe00000005 and
+/// 0xe00000009; the 2048x2048 one at 0x1000000000, 0x1000000006 and
+/// 0x1000000009), at the same moments of a run (one burst is at
+/// 0xe00000000 in each of four runs), and only the texture-slot pass made
+/// textures at such a boundary there, anew a dozen times a second, as it did
+/// at the odd ones. A real texture placed at the very first byte of one of
+/// the title's 4 GiB ranges shows the null or neutral view with value 2.
+///
+/// And real textures are placed there (why value 3). The title's streamed
+/// textures lie in one reservation of 24 GiB from 0x800000000 (xmem's line
+/// of a run: "title memory asked for as protection 0x801, kind 0x42000,
+/// flags 0x3: ... 24576 MB, last 0x800000000+0x600000000"; the window its
+/// pager hands streamed resources their addresses in, which the line's page
+/// mappings fill), in which 0x800000000, 0x900000000, 0xc00000000 and
+/// 0xd00000000 are addresses as any other, and among the first the pager
+/// hands out: the first views value 2 refused in three diagnostics runs
+/// (the lines of `small_address_view`) are 2048x2048 and 1024x1024 textures
+/// in BC1, BC5 and BC7, in the 64 KiB layout, shown from level 3 on (their
+/// larger levels not streamed in yet), at 0xc00000000 and 0xd00000000, and
+/// in two of the runs at 0x800000000, within four seconds of one another
+/// (in one, a 1024x1024 BC7 at 0xd00000000 is shown from level 3 and half a
+/// minute later from level 2: its levels arrive, as a streamed texture's
+/// do); one run names twelve such, six of them one after the other at
+/// 0xd00000000 within six minutes; and a run with the switch off has
+/// 0xc00000000 (a 1024x1024 BC7 from level 1, 1.44 MB) and 0xd00000000
+/// among the textures it read, each read once as any streamed texture is.
+/// In seven runs fifteen descriptions in that layout came at those four
+/// boundaries and none of them ever at an address with a low byte. With
+/// value 2 each shows the grey neutral texture for as long as the title
+/// keeps it there.
+///
+/// What value 2 was measured for are the title's views of light: R9G9B9E5
+/// views of the R32_UINT textures its shaders pack light into
+/// ([`alias_of`]), which carry one of the pairs of small numbers while
+/// their texture has no memory. Every read of 4 ms or more at a boundary in
+/// one run (34 at 0xe00000000, 21 at 0x1000000000: 650 ms) was of such a
+/// view, as are the waits for flights for a texture that its lines name
+/// (0xe00000000, 1706x960), and no other R9G9B9E5 texture filled from title
+/// memory was read in that run or in two others. So value 3 refuses, of the
+/// boundaries, only an R9G9B9E5 view's, and not where a texture the host
+/// writes starts ([`TARGETS_AT`], which the title's texture is in from its
+/// making until its release: a view of light whose texture does lie at a
+/// boundary is the host's to serve from that texture, as before). What it
+/// leaves as it was with value 1: the title's other pairs with a low word of
+/// 0 (at 0xc00000000 small tables and arrays, 16x4 RGBA16F, 32x32x53 BC7; at
+/// 0xe00000000 128x1 and 1x1 ones, 4 KiB at most, short of the card's
+/// writes at 0xe00001c20) make a texture of the bytes of whatever lies
+/// there.
+///
+/// With value 3 a view refused also claims no memory in the table of placed
+/// views (`crate::descriptor::host`, `Spans`: [`odd_view_claims_nothing`]).
+#[cfg(windows)]
+pub(crate) fn odd_view(address: u64, desc: &[u32; 14]) -> bool {
+    /// The format of the title's views of light (DXGI's number, which the
+    /// console shares): word 8 of a resource description.
+    const R9G9B9E5: u32 = 67;
+    let mode = odd_views();
+    no_texture_at(address, mode, desc[8] == R9G9B9E5)
+        // (Value 3, at a boundary: asked only of what the address and the
+        // format leave, a handful of views a second in the bursts.)
+        && (mode != 3 || address & 0xff != 0 || !target_starts_at(address))
+}
+
+/// The value of `VICTORY_ODD_VIEWS` (1 to 3; unset: 3; anything else: 0, off).
+#[cfg(windows)]
+fn odd_views() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_ODD_VIEWS").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            Ok("3") | Err(std::env::VarError::NotPresent) => 3,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "placed texture views at an address with a low byte make no texture (VICTORY_ODD_VIEWS=1)"
+            ),
+            2 => tracing::info!(
+                "placed texture views at an address with a low byte, or at a bare 4 GiB boundary from 4 to 128 GiB, make no texture (VICTORY_ODD_VIEWS=2)"
+            ),
+            3 => tracing::info!(
+                "placed texture views at an address with a low byte, or R9G9B9E5 views at a bare 4 GiB boundary from 4 to 128 GiB where no texture the host writes starts, make no texture and claim no memory (VICTORY_ODD_VIEWS=3)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+/// Whether a view [`odd_view`] refuses is also left out of the table of the
+/// memory placed views describe (`crate::descriptor::host`, `Spans`): with
+/// `VICTORY_ODD_VIEWS=3`, the default. With 1 and 2 it is noted there as
+/// before.
+///
+/// Why: that table takes a view the title writes at an address to mean that
+/// the views of other textures that start within 4 KiB of it are stale: it
+/// forgets them, takes their slots out of the texture queue and makes them
+/// null until the title writes them again (`Spans::note`,
+/// `HostHeap::note_buffer`, `HostHeap::unmake_stale`). A view that is no
+/// texture says nothing of the memory at the number it carries, and the
+/// numbers lie where real textures do: 0xc00000001 to 0xc0000000b are within
+/// 4 KiB of whatever streamed texture starts at 0xc00000000, and the title
+/// writes such views a dozen times a second in its bursts. Left out, a
+/// refused view's own slot is no longer made due by what the runtime maps or
+/// the card writes under the number either: there is nothing to upload for
+/// it. (Not measured: read from the code. No run so far tells which slots a
+/// view made stale.)
+#[cfg(windows)]
+pub(crate) fn odd_view_claims_nothing(address: u64, desc: &[u32; 14]) -> bool {
+    odd_views() == 3 && odd_view(address, desc)
+}
+
+/// Whether a title texture the host renders to or writes starts at `address`
+/// ([`TARGETS_AT`]).
+#[cfg(windows)]
+fn target_starts_at(address: u64) -> bool {
+    TARGETS_AT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&address)
+}
+
+/// [`odd_view`] by the address alone, with the switch's value `mode`;
+/// `light`: the view is in R9G9B9E5. (With `3` a boundary is refused only
+/// where no texture the host writes starts, which [`odd_view`] asks.)
+#[cfg(windows)]
+const fn no_texture_at(address: u64, mode: u8, light: bool) -> bool {
+    let low_byte = address & 0xff != 0;
+    let boundary = address & 0xffff_ffff == 0 && matches!(address >> 32, 1..=0x20);
+    match mode {
+        1 => low_byte,
+        2 => low_byte || boundary,
+        3 => low_byte || (boundary && light),
+        _ => false,
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
+    if odd_view(address, desc) {
+        return None;
+    }
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
@@ -5879,11 +6049,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     key[13] = 0;
     let desc = &key;
     let shard = placed_shard(address);
-    {
-        let map = crate::texture::action_memory::read_timed(shard, 0);
-        if let Some(&r) = map.get(&(address, *desc)) {
-            return Some(Placed::retain(r as This));
-        }
+    let known = || {
+        crate::texture::action_memory::read_timed(shard, 0)
+            .get(&(address, *desc))
+            .map(|&r| Placed::retain(r as This))
+    };
+    if let Some(found) = known() {
+        return Some(found);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -5891,6 +6063,21 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
         return None;
     }
     let mut out = std::ptr::null();
+    // The resource is made outside the table's lock: the list threads look
+    // up textures in it all the time, and while one was made under it they
+    // all waited (a timeline of a busy scene: ~40% of the list calls of
+    // 5 ms or more was waiting, most of it for this lock). Those that make
+    // one take turns by `MAKING` and look again under it, so no texture is
+    // made twice. (Made twice and the second let go once the table had the
+    // first, as here before: the second took the first one's place in
+    // `TARGETS_AT` when it was made and took the entry with it when it was
+    // let go, so the texture kept was in no `TARGETS_AT`.) The wait for the
+    // turn counts as the table's (`LOCK_WAIT_LONGEST_US[0]`).
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = crate::texture::action_memory::lock_timed(&MAKING, 0);
+    if let Some(found) = known() {
+        return Some(found);
+    }
     let backing = Backing::Viewed(address as *mut u8);
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
@@ -5900,20 +6087,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let (placed, duplicate, length) = {
+    let (placed, length) = {
         let mut map = crate::texture::action_memory::write_timed(shard, 0);
-        if let Some(&existing) = map.get(&(address, *desc)) {
-            (Placed::retain(existing as This), true, 0)
-        } else {
-            map.insert((address, *desc), out as usize);
-            let total = PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            (Placed::retain(out), false, total)
-        }
+        // (Nothing is in the table under this key: `known` said so under
+        // `MAKING`, and only those holding it put textures in.)
+        map.insert((address, *desc), out as usize);
+        let total = PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        (Placed::retain(out), total)
     };
-    if duplicate {
-        object::release_boxed::<Resource>(out);
-        return Some(placed);
-    }
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     trim_placed_later(length);
@@ -8520,6 +8701,46 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!copy_target_needs_detach(true, false, false, false));
         assert!(!copy_target_needs_detach(false, true, true, true));
         assert!(!copy_target_needs_detach(false, false, true, true));
+    }
+
+    #[test]
+    fn odd_views_name_no_texture_by_the_switch_value() {
+        let (odd, boundary, real) = (0xe_0000_0003u64, 0xe_0000_0000u64, 0xc_2fc0_0000u64);
+        for light in [false, true] {
+            for mode in [0, 4] {
+                assert!(!no_texture_at(odd, mode, light) && !no_texture_at(boundary, mode, light));
+            }
+            assert!(no_texture_at(odd, 1, light) && !no_texture_at(boundary, 1, light));
+            assert!(no_texture_at(odd, 2, light) && no_texture_at(boundary, 2, light));
+            assert!(no_texture_at(0x10_0000_0000, 2, light));
+            assert!(no_texture_at(0x20_0000_0000, 2, light));
+            // Real textures: 256-byte aligned, not at a bare boundary, or
+            // past 128 GiB; address 0 is handled before (no texture either
+            // way).
+            for mode in [1, 2, 3] {
+                assert!(!no_texture_at(real, mode, light));
+                assert!(!no_texture_at(0xc_0000_0100, mode, light));
+                assert!(!no_texture_at(0x21_0000_0000, mode, light));
+                assert!(!no_texture_at(0, mode, light));
+            }
+            // Value 3: a low byte whatever the format.
+            assert!(no_texture_at(odd, 3, light) && no_texture_at(0xc_0000_000b, 3, light));
+        }
+        // Value 3 at a boundary: the title's views of light alone (the
+        // 1706x960 one at 0xe00000000, the 2048x2048 one at 0x1000000000);
+        // the streamed textures the title places at 0x800000000, 0x900000000,
+        // 0xc00000000 and 0xd00000000 are textures.
+        assert!(no_texture_at(boundary, 3, true) && no_texture_at(0x10_0000_0000, 3, true));
+        for streamed in [
+            0x8_0000_0000u64,
+            0x9_0000_0000,
+            0xc_0000_0000,
+            0xd_0000_0000,
+        ] {
+            assert!(no_texture_at(streamed, 2, false));
+            assert!(!no_texture_at(streamed, 3, false));
+        }
+        assert!(!no_texture_at(boundary, 3, false));
     }
 
     #[test]

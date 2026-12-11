@@ -4507,7 +4507,18 @@ impl HostHeap {
                 // Views at address 0 have no memory yet: indexing them in
                 // `Spans` poisons `SPANNED[0] = 0` and makes address-0 views
                 // mark earlier address-0 slots stale (black).
-                if at == 0 {
+                // A view that is no texture (`VICTORY_ODD_VIEWS=3`, the
+                // default, `crate::resource::odd_view_claims_nothing`; never
+                // with 0, 1 or 2) describes no memory either: as a slot
+                // written with something that is no placed texture, it is
+                // forgotten below if it was in the spans, makes no view of a
+                // texture that does lie near its number stale, and is not
+                // made due by what is mapped or written there. It stays in
+                // the texture queue (above), as before: the pass that looks
+                // at it makes the slot the null it shows
+                // (`State::heap_textures`: no texture behind the view, the
+                // slot is made at once).
+                if at == 0 || crate::resource::odd_view_claims_nothing(at, resource) {
                     None
                 } else {
                     let held = crate::resource::placed_bytes_from(
@@ -7636,6 +7647,31 @@ fn needs_upload_retry(view: &View) -> bool {
     }
 }
 
+/// Diagnostics: the words of placed texture views whose address is two small
+/// numbers (the high word 0x20 at most, the low word under 0x1000:
+/// 0xe00000000, 0xe00000003, 0x1000000009), once for each address and
+/// description, 160 at most (48 were all used early in one run). They
+/// should say whether the title marks such views somewhere else, also those
+/// with a low byte of zero, which `VICTORY_ODD_VIEWS=1` leaves be.
+#[cfg(feature = "diagnostics")]
+fn small_address_view(address: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+    if address == 0 || address >> 32 > 0x20 || address & 0xffff_ffff >= 0x1000 {
+        return;
+    }
+    static SAID: Mutex<std::collections::BTreeSet<(u64, [u32; 14])>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() >= 160 || !said.insert((address, *resource)) {
+        return;
+    }
+    drop(said);
+    tracing::info!(
+        address = format_args!("{address:#x}"),
+        odd = crate::resource::odd_view(address, resource),
+        "a placed texture view at an address of two small numbers: resource {resource:?}, view {desc:?}"
+    );
+}
+
 pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
     const BUFFER: u32 = 1;
     let View::Placed(false, resource, desc) = view else {
@@ -7645,6 +7681,8 @@ pub(crate) fn placed_texture(view: &View) -> Option<PlacedView> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    #[cfg(feature = "diagnostics")]
+    small_address_view(address, resource, desc);
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture.this(), crate::resource::first_mip(desc));
     Some(PlacedView {
