@@ -939,11 +939,10 @@ impl Memory {
             let wrote = written
                 .as_mut()
                 .map(|notes| take_write_stamp(notes, page as usize));
-            let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
-            if !stale {
+            let Some((never, taken)) = brought(held.taken, wrote, now) else {
                 continue;
-            }
-            let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
+            };
+            held.taken = taken;
             if let Some(i) = held.card {
                 card::add(&self.card_pages[i].1, page * PAGE, 0, PAGE as usize, never);
                 continue;
@@ -1083,6 +1082,9 @@ impl Memory {
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
         self.take(page, 0, PAGE as usize, true);
+        if let Some(held) = self.pages.get_mut(&page) {
+            held.taken = taken_when_placed(held.taken);
+        }
         true
     }
 
@@ -1722,6 +1724,28 @@ fn packed_len(header: u64) -> Option<u64> {
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
 }
 
+/// What [`Memory::bring`] does with a page last taken at `taken` (0: never)
+/// whose write stamp the watch gave as `wrote` (`None`: no answer; 0: no
+/// write noted): `None` if it is not stale, else whether it was never taken
+/// (sent whole, over what is there) and what its `taken` becomes, `now` (the
+/// watch's clock; 1 without an answer).
+#[inline]
+fn brought(taken: u64, wrote: Option<u64>, now: u64) -> Option<(bool, u64)> {
+    let stale = taken == 0 || wrote.is_none_or(|w| w > taken);
+    stale.then_some((taken == 0, now.max(1)))
+}
+
+/// The `taken` of a page [`Memory::place`] just took whole: taken (1, "taken,
+/// no stamp", if it never was). Left at 0, the next [`Memory::bring`] of it
+/// (another list's, or [`Memory::look_again`]'s, frames later) would take it
+/// as never taken and send the whole title page up again: the packed bytes,
+/// over what the builder unpacked on the card since. Taken, a later `bring`
+/// takes only what the title writes after this, dword by dword.
+#[inline]
+fn taken_when_placed(taken: u64) -> u64 {
+    taken.max(1)
+}
+
 /// The page's write stamp from an ascending series of queries. Adjacent
 /// results need no search. Jump over unused notes for gaps in held pages.
 fn take_write_stamp(notes: &mut &[(usize, u64)], page: usize) -> u64 {
@@ -2280,6 +2304,42 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `bring` makes of a page's stamps, and of a page `place` took
+    /// whole: it counts as taken, so the next `bring` sends nothing unless
+    /// the title wrote it since, and then merges it dword by dword; it is
+    /// never sent whole again over what the builder unpacked on the card.
+    #[test]
+    fn a_placed_page_is_sent_whole_once() {
+        // A page as `bring` takes it: whole the first time, then only after a
+        // write noted later than the last take.
+        assert_eq!(brought(0, Some(0), 9), Some((true, 9)));
+        assert_eq!(brought(9, Some(0), 12), None);
+        assert_eq!(brought(9, Some(9), 12), None);
+        assert_eq!(brought(9, Some(10), 12), Some((false, 12)));
+        // No answer from the watch: stale; whole only if never taken; the
+        // clock stands at 1 then.
+        assert_eq!(brought(9, None, 1), Some((false, 1)));
+        assert_eq!(brought(0, None, 1), Some((true, 1)));
+        // `place` takes a page it just began to hold, never taken before.
+        let placed = taken_when_placed(0);
+        assert_eq!(placed, 1);
+        assert_eq!(
+            brought(placed, Some(0), 7),
+            None,
+            "no write since, nothing to send"
+        );
+        assert_eq!(
+            brought(placed, Some(5), 7),
+            Some((false, 7)),
+            "a write since, merged"
+        );
+        assert_eq!(
+            brought(placed, None, 1),
+            Some((false, 1)),
+            "no answer, merged, not whole"
+        );
+    }
 
     #[test]
     fn fault_lookahead_never_leaves_the_existing_mirror() {
