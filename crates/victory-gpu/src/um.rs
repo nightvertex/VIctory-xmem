@@ -225,6 +225,9 @@ struct Pool {
 
 struct State {
     pools: Vec<Option<Pool>>,
+    /// Ids of pools taken out of `pools` whose close has not ended
+    /// ([`close_pools`]): no new pool gets one of them ([`State::free_id`]).
+    closing: Vec<usize>,
     views: BTreeMap<usize, (usize, u32, u64)>,
     spans: BTreeMap<usize, usize>,
     cpu_spans: BTreeMap<usize, usize>,
@@ -244,6 +247,30 @@ impl State {
             self.changed.pop_front();
         }
         self.changed.push_back((self.seq, at, len));
+    }
+
+    /// Takes pool `id` out, to be closed once the lock is let go
+    /// ([`close_pools`]); its id stays in `closing` until then.
+    fn take_pool(&mut self, id: usize) -> Option<Pool> {
+        let pool = self.pools.get_mut(id)?.take()?;
+        self.closing.push(id);
+        Some(pool)
+    }
+
+    /// The id for a new pool: the first slot with no pool in it and no
+    /// close under way, or a slot more.
+    fn free_id(&self) -> usize {
+        self.pools
+            .iter()
+            .enumerate()
+            .position(|(id, pool)| pool.is_none() && !self.closing.contains(&id))
+            .unwrap_or(self.pools.len())
+    }
+
+    /// The close of `gone` has ended: their ids may go to new pools.
+    fn closed(&mut self, gone: &[(usize, Pool)]) {
+        self.closing
+            .retain(|id| !gone.iter().any(|&(done, _)| done == *id));
     }
 }
 
@@ -904,6 +931,7 @@ fn load() -> Option<Um> {
         image_vm_wait: false,
         state: Mutex::new(State {
             pools: Vec::new(),
+            closing: Vec::new(),
             views: BTreeMap::new(),
             spans: BTreeMap::new(),
             cpu_spans: BTreeMap::new(),
@@ -1513,11 +1541,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         static_window_add(window, bytes as usize);
     }
     let mut state = um.state();
-    let id = state
-        .pools
-        .iter()
-        .position(|p| p.is_none())
-        .unwrap_or(state.pools.len());
+    let id = state.free_id();
     let pool = Some(Pool {
         memory,
         window,
@@ -1703,13 +1727,11 @@ pub fn pool_gone(id: u32) {
     };
     pool.dead = true;
     card(pool);
-    if pool.views == 0 {
-        let gone = state.pools[id as usize].take();
+    if pool.views == 0
+        && let Some(pool) = state.take_pool(id as usize)
+    {
         drop(state);
-        let _closed = lazy::pool_closing(id as usize);
-        if let Some(pool) = gone {
-            um.free_pool(&pool, id as usize);
-        }
+        close_pools(um, vec![(id as usize, pool)]);
     }
 }
 
@@ -1721,11 +1743,22 @@ pub fn alias(id: u32, offset: u64, len: usize, at: usize) -> bool {
     shown
 }
 
+/// Closes pools that `forget` or `pool_gone` took out ([`State::take_pool`]),
+/// once the state lock is let go: what `lazy`, `residency` and `demand` keep
+/// of each by its id, then its memory. The ids go back to new pools only
+/// after that ([`State::closed`]): a new pool given one earlier would have
+/// what is kept of it by that id closed here.
 fn close_pools(um: &Um, gone: Vec<(usize, Pool)>) {
-    for (id, pool) in gone {
-        let _closed = lazy::pool_closing(id);
-        um.free_pool(&pool, id);
+    if gone.is_empty() {
+        return;
     }
+    for (id, pool) in &gone {
+        let _closed = lazy::pool_closing(*id);
+        um.free_pool(pool, *id);
+    }
+    // After the guards of `lazy::pool_closing` are let go: nothing holds
+    // `WARMING` and the state lock together.
+    um.state().closed(&gone);
 }
 
 fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
@@ -1849,7 +1882,7 @@ fn forget(state: &mut State, at: usize, len: usize) -> Vec<(usize, Pool)> {
         }
         pool.views = pool.views + pieces - 1;
         if pool.dead && pool.views == 0
-            && let Some(pool) = state.pools[id as usize].take()
+            && let Some(pool) = state.take_pool(id as usize)
         {
             closed.push((id as usize, pool));
         }
@@ -3416,5 +3449,86 @@ mod marks_model {
             model.check();
             assert!(!marked(&CARD, BASE, 5 * K64).any(|on| on), "quick {quick}");
         }
+    }
+}
+
+#[cfg(test)]
+mod pool_ids {
+    //! A pool's id goes to no new pool while the close of the pool that had
+    //! it is under way: `forget` and `pool_gone` take a pool out under the
+    //! state lock ([`State::take_pool`]) and close it once the lock is let go
+    //! ([`close_pools`]), while `pool` picks an id under the lock
+    //! ([`State::free_id`]). Without the driver: the state alone, and the
+    //! real `forget`.
+    use super::*;
+
+    /// Title addresses that no other test maps or marks (`forget` unmarks
+    /// them on [`SHOWN`]).
+    const BASE: usize = 3 << 30;
+
+    fn state() -> State {
+        State {
+            pools: Vec::new(),
+            closing: Vec::new(),
+            views: BTreeMap::new(),
+            spans: BTreeMap::new(),
+            cpu_spans: BTreeMap::new(),
+            mirrors: BTreeMap::new(),
+            phases: BTreeMap::new(),
+            refused: false,
+            seq: 0,
+            changed: VecDeque::new(),
+        }
+    }
+
+    /// A pool in the PC's memory, not paged: `forget` tells `residency`,
+    /// `demand` and the card's marks nothing of it.
+    fn in_ram(views: u64, dead: bool) -> Option<Pool> {
+        Some(Pool {
+            vram: false,
+            paged: false,
+            card: false,
+            demand: false,
+            memory: 0,
+            window: 0,
+            bytes: K64 as u64,
+            views,
+            dead,
+            places: Vec::new(),
+            ragged: false,
+        })
+    }
+
+    #[test]
+    fn an_id_goes_to_a_new_pool_only_once_its_close_has_ended() {
+        let mut state = state();
+        // Pool 0 alive, pool 1 dead with one view left, slot 2 empty.
+        state.pools = vec![in_ram(0, false), in_ram(1, true), None];
+        state.views.insert(BASE, (K64, 1, 0));
+        assert_eq!(state.free_id(), 2);
+        // The last view of pool 1 goes: `forget` takes it out, to be closed.
+        let one = forget(&mut state, BASE, K64);
+        assert_eq!(one.iter().map(|&(id, _)| id).collect::<Vec<_>>(), [1]);
+        assert!(state.pools[1].is_none() && state.views.is_empty());
+        // Its slot is empty and its close not done: the next pool gets the
+        // slot that was empty before, and the one after a slot more.
+        assert_eq!(state.free_id(), 2);
+        state.pools[2] = in_ram(0, false);
+        assert_eq!(state.free_id(), 3);
+        // `pool_gone` of pool 0, which has no views: taken out at once.
+        let zero = state.take_pool(0).expect("pool 0");
+        assert_eq!(state.closing, [1, 0]);
+        assert_eq!(state.free_id(), 3);
+        // An empty slot is not taken out, and its id not held.
+        assert!(state.take_pool(1).is_none());
+        assert_eq!(state.closing, [1, 0]);
+        // The close of pool 1 ends (`close_pools`): the next pool gets 1.
+        state.closed(&one);
+        assert_eq!(state.closing, [0]);
+        assert_eq!(state.free_id(), 1);
+        // And that of pool 0.
+        state.closed(&[(0, zero)]);
+        assert!(state.closing.is_empty());
+        assert_eq!(state.free_id(), 0);
     }
 }
