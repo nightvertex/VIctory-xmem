@@ -11913,10 +11913,20 @@ fn long_frames_told() -> u64 {
 /// its own time went to (counters the second's line takes and clears are
 /// read here as they stand: a frame across that take shows less): to find
 /// what the hitches are, by the lines around them.
+///
+/// With `VICTORY_PASS_REFRESH` the line also says what the texture-slot
+/// pass read aside during the frame (`crate::texture::early`):
+/// `pass_read_ms`, of all its threads together, and `pass_read_mb`. That
+/// reading is no part of the preparing: `texture_ms` no longer holds its
+/// time (`crate::texture::Staging::refresh_aside`); `texture_mb` holds its
+/// bytes as before, `pass_read_mb` says how many of them. With the switch
+/// off the line is as it was.
 fn long_frame() {
-    static LAST: Mutex<Option<(crate::clock::Instant, [u64; 6])>> = Mutex::new(None);
+    static LAST: Mutex<Option<(crate::clock::Instant, [u64; 8])>> = Mutex::new(None);
     static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = crate::clock::Instant::now();
+    // (Never cleared: zeros with the switch off.)
+    let aside = crate::texture::early::read_so_far();
     let counts = [
         SUBMISSION_US[0].load(Ordering::Relaxed),
         SUBMISSION_US[1].load(Ordering::Relaxed),
@@ -11924,6 +11934,8 @@ fn long_frame() {
         PREPARING[1].load(Ordering::Relaxed),
         PREPARING[2].load(Ordering::Relaxed),
         PREPARING[3].load(Ordering::Relaxed),
+        aside[0],
+        aside[1],
     ];
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, before)) = last.replace((now, counts)) {
@@ -11934,6 +11946,21 @@ fn long_frame() {
                 .zip(before)
                 .map(|(&c, b)| if c >= b { c - b } else { c })
                 .collect();
+            if crate::texture::early::threads() > 0 {
+                tracing::info!(
+                    ms = crate::two(ms),
+                    preparing_ms = crate::two(d[0] as f64 / 1000.0),
+                    gpu_wait_ms = crate::two(d[1] as f64 / 1000.0),
+                    copy_ms = crate::two(d[2] as f64 / 1000.0),
+                    copy_mb = crate::two(d[3] as f64 / 1e6),
+                    texture_ms = crate::two(d[4] as f64 / 1000.0),
+                    texture_mb = crate::two(d[5] as f64 / 1e6),
+                    pass_read_ms = crate::two(d[6] as f64 / 1000.0),
+                    pass_read_mb = crate::two(d[7] as f64 / 1e6),
+                    "long frame"
+                );
+                return;
+            }
             tracing::info!(
                 ms = crate::two(ms),
                 preparing_ms = crate::two(d[0] as f64 / 1000.0),

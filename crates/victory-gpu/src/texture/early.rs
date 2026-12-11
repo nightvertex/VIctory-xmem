@@ -33,7 +33,12 @@
 //!   Such a one is the pass's alone: it is
 //!   taken out of the table when the pass has asked for its upload
 //!   (`unstage`), and the list, which nothing else has until the pass puts
-//!   it in `READY`, holds it. A staging buffer draws read through a table
+//!   it in `READY`, holds it. (But for one a bake's pass on a translator
+//!   took from the table in the moment before that, `State::early_textures`
+//!   or `State::bring_bake_sources`: then that list holds it too. Both
+//!   refresh it under its lock, whichever comes second finds it filled, and
+//!   one of them claims the upload, `claim_upload`: as when both read it at
+//!   their submissions.) A staging buffer draws read through a table
 //!   (not made for one upload) is left to the submissions, as before: lists
 //!   in the air may copy from it.
 //! - Reading is [`super::Staging::refresh`], the very call the submission
@@ -51,12 +56,33 @@
 //!   told by the guards, the landings and the runtime), and the next pass
 //!   compares the memory with what the host copy was filled from
 //!   (`compare_source` against `note_held`), which is what was read here.
-//!   The one case in which the card shows other bytes than before, for a
-//!   frame or two: a submission sent after the reading here and before the
-//!   pass's list, whose shaders write the texture's memory in place. The
+//!   The cases in which the card shows other bytes than before, until the
+//!   slot's next upload (a frame or two; more while the passes are long):
+//!   a submission sent after the reading here and before the pass's list,
+//!   whose shaders write the texture's memory in place (or a texture of
+//!   theirs is copied back into it when it lands, `crate::texback`). The
 //!   submission of the list read that write (it waited for the flight);
 //!   now the upload has the bytes from before it, and the flight's landing
-//!   makes the slot due (`placed_landed`), so the next pass uploads again.
+//!   makes the slot due (`placed_landed`; `copy_mapped` for a texture copied
+//!   back), so the next pass uploads again.
+//!   (One sent while a round is under way: part of each. What is in the air
+//!   is asked once, before the round, which lasted up to a quarter of a
+//!   second in a burst where it was measured; nothing here holds the
+//!   submissions off meanwhile.) And what
+//!   such a submission does to the memory on the processor before the
+//!   pass's list is submitted: a copy of the title's into it (`Step::Copy`),
+//!   or pages the line maps there (the title's page mappings are the line's
+//!   jobs, done in the queue's order). The list's submission came after
+//!   those, the reading here need not; they tell the write watch, the
+//!   content written under views and the mappings
+//!   (`crate::watch::wrote`, `crate::inplace::texture_write`,
+//!   `crate::descriptor::host::remapped`), which make the slot due (the
+//!   write watch: which the slot's next look asks). A
+//!   texture object picked by index (not a placed view) is in none of the
+//!   tables the landings and the mappings ask: its later looks find the
+//!   difference by its fingerprint (`RECHECK_FRAMES`), as they find what the
+//!   title writes late, or not at all where the fingerprint's three windows
+//!   miss it, as before.
 //! - The slots that wait for these uploads flip when the list has run
 //!   (`texture_slot_show_after`, `texture_slot_flip`), wherever in time that
 //!   is; the lists of the pass still reach the submissions one after
@@ -68,9 +94,14 @@
 //! the pass's own (2 to 4) the others are threads of this file's, which do
 //! nothing else: the threads beside the submitting thread (`shadow::wide`)
 //! are not used, so no submission waits behind a pass's reading.
+//!
+//! The reading's time is counted apart from the submissions' preparing
+//! ([`super::Staging::refresh_aside`], [`read_so_far`]), and the pass's
+//! thread does not wait for a thread that never took its place in a round
+//! ([`take_back`]).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::Staging;
@@ -98,7 +129,9 @@ pub(crate) fn threads() -> usize {
 struct Round {
     due: Vec<Arc<Staging>>,
     next: AtomicUsize,
-    /// The other threads still at it.
+    /// The places given to the other threads that are not counted off yet:
+    /// by the thread that took one, when it is done with it ([`Done`]), or
+    /// by the thread that asked, for those nobody took ([`take_back`]).
     left: Mutex<usize>,
     done: Condvar,
 }
@@ -111,9 +144,25 @@ impl Round {
             let Some(staging) = self.due.get(i) else {
                 return;
             };
-            staging.refresh();
+            // (Not `refresh`: this is no submission's preparing, and its
+            // time is not counted as such, `Staging::refresh_aside`.)
+            let (read, us) = staging.refresh_aside();
+            READ[0].fetch_add(us, Relaxed);
+            READ[1].fetch_add(read as u64, Relaxed);
         }
     }
+}
+
+/// Since the start, of the reading here: the microseconds of all its threads
+/// together, and the bytes of title memory read.
+static READ: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`READ`] as it stands, for the long frame line (`crate::host`): the time
+/// a frame's `texture_ms` no longer holds (`Staging::refresh_aside`), and
+/// the part of its `texture_mb` that was read here. Zeros with the switch
+/// off.
+pub(crate) fn read_so_far() -> [u64; 2] {
+    [0, 1].map(|i| READ[i].load(Relaxed))
 }
 
 /// One of the other threads is done with a round, however it ends.
@@ -185,6 +234,23 @@ fn helpers(wanted: usize) -> usize {
     })
 }
 
+/// Takes back the places of `round` that no other thread has taken yet:
+/// how many, for the thread that asked to count off `left` itself.
+///
+/// A place is in `ROUNDS` until a thread takes it, under that lock, and
+/// counts itself off `left` when it is done with it (`Done`); one removed
+/// here, under the same lock, is counted off by the caller. So each of the
+/// round's places is counted off once, by the thread that took it or by the
+/// one that asked, and `left` is zero when the threads that did take one
+/// have left the round: those removed here are places nobody counted off, so
+/// `left` holds at least that many.
+fn take_back(round: &Arc<Round>) -> usize {
+    let mut rounds = ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = rounds.len();
+    rounds.retain(|other| !Arc::ptr_eq(other, round));
+    waiting - rounds.len()
+}
+
 /// Fewer staging buffers than this are read by the pass's thread alone.
 const FEW: usize = 8;
 
@@ -251,7 +317,13 @@ pub(crate) fn read(list: &crate::host::HostList) {
         ROUNDS.1.notify_all();
     }
     round.work();
+    // Nothing is left to take now (`Round::work` returns when every staging
+    // buffer has been taken), so the places no other thread has taken yet
+    // are taken back and not waited for: the list waited here until each of
+    // those threads had woken, found nothing and said so.
+    let untaken = if others > 0 { take_back(&round) } else { 0 };
     let mut left = round.left.lock().unwrap_or_else(|e| e.into_inner());
+    *left -= untaken;
     while *left > 0 {
         left = round.done.wait(left).unwrap_or_else(|e| e.into_inner());
     }
@@ -264,7 +336,6 @@ pub(crate) fn read(list: &crate::host::HostList) {
 /// time the pass's thread was at it (which is how much later its lists
 /// reach a submission).
 fn told(buffers: u64, bytes: u64, us: u64) {
-    use std::sync::atomic::AtomicU64;
     static SUMS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static LONGEST: AtomicU64 = AtomicU64::new(0);
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -324,5 +395,49 @@ mod tests {
         assert_eq!(ended, [true, false, true]);
         assert_eq!(*round.left.lock().unwrap_or_else(|e| e.into_inner()), 0);
         assert!(round.next.load(Relaxed) >= 4);
+    }
+
+    /// The thread that asked does not wait for a place no other thread
+    /// took: it takes those back and counts them off itself, and what is
+    /// left to wait for are the threads that did take one.
+    #[test]
+    fn places_nobody_took_are_taken_back_and_counted_off() {
+        let round = Arc::new(Round {
+            due: Vec::new(),
+            next: AtomicUsize::new(0),
+            left: Mutex::new(3),
+            done: Condvar::new(),
+        });
+        let held = |round: &Round| *round.left.lock().unwrap_or_else(|e| e.into_inner());
+        ROUNDS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend((0..3).map(|_| round.clone()));
+        // One of the other threads takes its place and has not left yet.
+        let taken = ROUNDS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .expect("three places");
+        let untaken = take_back(&round);
+        assert_eq!(untaken, 2);
+        *round.left.lock().unwrap_or_else(|e| e.into_inner()) -= untaken;
+        // The one that took a place is still waited for, and only that one.
+        assert_eq!(held(&round), 1);
+        drop(Done(&taken));
+        assert_eq!(held(&round), 0);
+        // Nothing of the round is left for a thread to take, and taking
+        // back again finds nothing.
+        assert_eq!(take_back(&round), 0);
+        assert!(
+            !ROUNDS
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|other| Arc::ptr_eq(other, &round))
+        );
     }
 }

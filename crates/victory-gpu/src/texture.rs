@@ -71,7 +71,8 @@ pub(crate) struct Staging {
     serial: u64,
     holds: Arc<crate::resource::Holds>,
     /// Made by the pass over textures picked by index, for one upload
-    /// ([`once`]): read when the list is submitted, and never looked at again.
+    /// ([`once`]): read when the list is submitted (or before, by the pass
+    /// itself: [`early`]), and never looked at again.
     once: std::sync::atomic::AtomicBool,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
@@ -147,8 +148,10 @@ static VERSION_COUNTS: [std::sync::atomic::AtomicU64; 4] =
 /// and the bench count them: `texture_unguarded_changes`, "audit misses").
 const AUDIT_FRAMES: u64 = 120;
 
-// SAFETY: the staging mapping is written only at submission, under
-// `last`'s lock; the title memory is only read.
+// SAFETY: the staging mapping is written only by a refresh, under `last`'s
+// lock (at submission, by the uploads ahead, or by the pass that reads its
+// uploads before its list is submitted, `early`); the title memory is only
+// read.
 unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
@@ -2320,12 +2323,46 @@ impl Staging {
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
         use std::sync::atomic::Ordering::Relaxed;
+        let (read, us) = self.refresh_told();
+        let preparing = &crate::host::PREPARING;
+        preparing[2].fetch_add(us, Relaxed);
+        preparing[3].fetch_add(read as u64, Relaxed);
+    }
+
+    /// [`Staging::refresh`] by a thread that prepares no submission (the
+    /// pass that reads its uploads before its list is submitted, [`early`]):
+    /// the same reading, under the same lock, its time not counted with the
+    /// preparing. Returns the bytes of title memory read and the
+    /// microseconds it took. (The uploads ahead's
+    /// [`Staging::refresh_background`] is counted the same way; this one also
+    /// returns what [`early`] counts.)
+    ///
+    /// Why: `crate::host::PREPARING` is "of the preparing", the frame line's
+    /// and the long frame line's `texture_ms`, and the submission's batches
+    /// take the time added while they ran back out of it as theirs
+    /// (`Batch::refresh_spans`, `Batch::refresh_textures`). The pass's
+    /// threads added their own sum there: all of it when no submission was
+    /// refreshing, none of what fell inside one. In one run
+    /// (`VICTORY_PASS_REFRESH=3`) `texture_ms` was more than
+    /// `preparing_ms` in 106 of its 217 long frame lines and more than the
+    /// frame itself in 24; the mean of the frame lines was 1.66 ms where a
+    /// run without the switch had 0.31. The bytes stay in `texture_mb`, which
+    /// nothing takes back out and which is read as what was read of
+    /// textures in a frame, by whichever thread (the uploads ahead's are in
+    /// it too).
+    pub(crate) fn refresh_aside(&self) -> (usize, u64) {
+        let (read, us) = self.refresh_told();
+        crate::host::PREPARING[3].fetch_add(read as u64, std::sync::atomic::Ordering::Relaxed);
+        (read, us)
+    }
+
+    /// The refresh itself: the bytes of title memory read and the
+    /// microseconds it took.
+    fn refresh_told(&self) -> (usize, u64) {
         let started = crate::clock::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
-        let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
-        preparing[3].fetch_add(read as u64, Relaxed);
+        (read, started.elapsed().as_micros() as u64)
     }
 
     /// Like [`Staging::refresh`], called by the uploads ahead's workers
