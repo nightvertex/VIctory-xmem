@@ -218,6 +218,9 @@ struct Pool {
     views: u64,
     dead: bool,
     places: Vec<(usize, usize)>,
+    /// A place of it, now or before, did not start and end on 64 KiB pages
+    /// ([`ragged`]).
+    ragged: bool,
 }
 
 struct State {
@@ -447,11 +450,102 @@ fn inside(at: usize, len: usize) -> bool {
     at >= SPACE.0 && at.checked_add(len.max(1)).is_some_and(|end| end <= SPACE.1)
 }
 
+/// Whether `pool` is the card's own memory, alive and shown at one place:
+/// what [`card`] marks its places as on [`CARD`].
+fn alone(pool: &Pool) -> bool {
+    pool.vram && !pool.dead && pool.places.len() == 1
+}
+
 fn card(pool: &Pool) {
-    let alone = pool.vram && !pool.dead && pool.places.len() == 1;
+    let alone = alone(pool);
     for &(at, len) in &pool.places {
         mark(&CARD, at, len, alone);
     }
+}
+
+/// Whether a place does not start and end on 64 KiB pages: the first or
+/// last page of its marks on [`CARD`] then holds bytes that are not its own.
+fn ragged(at: usize, len: usize) -> bool {
+    (at | len) & (K64 - 1) != 0
+}
+
+/// `map` showed a card pool at one more place.
+fn place_added(pool: &mut Pool, at: usize, len: usize, quick: bool) {
+    let was = alone(pool);
+    pool.places.push((at, len));
+    pool.ragged |= ragged(at, len);
+    card_after(pool, was, Some((at, len)), quick);
+}
+
+/// `forget` took a card pool's view at `base` away, all but `left` of it,
+/// and unmarked the part that went.
+fn place_cut(pool: &mut Pool, base: usize, left: [Option<(usize, usize)>; 2], quick: bool) {
+    let was = alone(pool);
+    pool.places.retain(|&(place, _)| place != base);
+    pool.places.extend(left.into_iter().flatten());
+    pool.ragged |= left.iter().flatten().any(|&(at, len)| ragged(at, len));
+    card_after(pool, was, None, quick);
+}
+
+/// The marks on [`CARD`] of a card pool's places after `map` or `forget`
+/// changed them. `was` is what [`alone`] said before the change and `new`
+/// the place it added; `forget` adds none, because what it leaves of a view
+/// lies inside that view.
+///
+/// Not `quick`: all of them are marked again ([`card`]), as before.
+///
+/// `quick` ([`card_marks`], the default): the same marks,
+/// without the ones that change nothing. A pool that is not alone and never
+/// had a ragged place has all its places unmarked already:
+///
+/// - with no place there is nothing marked; when it stops being alone or
+///   dies, all its places are unmarked (marked again, here or in
+///   `pool_gone`); a place it takes while not alone is unmarked here, and
+///   what `forget` leaves of a place lies inside it;
+/// - nothing else marks its pages. Only the place of a pool that is alone
+///   is ever marked; places are views, which do not overlap, and a place
+///   that starts and ends on 64 KiB pages shares no page with a range it
+///   does not overlap.
+///
+/// So when the pool was not alone and still is not, only `new` needs its
+/// marks. In every other case all places are marked again: when being alone
+/// starts or stops; while it lasts, the one place there is (`forget` unmarks
+/// whole pages, so a cut off the 64 KiB grid takes a page of what it leaves
+/// with it); and for a pool with a ragged place, whose first or last page
+/// the place of a pool that is alone may share, and mark in between.
+fn card_after(pool: &Pool, was: bool, new: Option<(usize, usize)>, quick: bool) {
+    if !quick || was || pool.ragged || alone(pool) {
+        card(pool);
+        return;
+    }
+    if let Some((at, len)) = new {
+        mark(&CARD, at, len, false);
+    }
+}
+
+/// Whether the marks that change nothing are left out ([`card_after`]): by
+/// default. `VICTORY_CARD_MARKS=0` (any value but 1): off, and every change
+/// of a card pool's places marks all of them again, as before.
+///
+/// Why (a diagnostics run): during the load the title shows a 710 MB pool
+/// of the card's memory at 36 K places, one 64 KiB page a call, and each
+/// call marked every place the pool had by then, 650 million marks in all:
+/// 3.2 s of the title's time in `map` outside the driver's call, in the
+/// four seconds of one 3.8 s loading frame. (The title's pools of physical
+/// pages have places and marks only where they are not paged:
+/// `VICTORY_PAGES=0`, or a driver that moves no pages.)
+fn card_marks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CARD_MARKS")
+            .is_none_or(|v| v.to_str().is_some_and(|v| v.trim() == "1"));
+        if on {
+            tracing::info!(
+                "unified memory: a change of a card pool's places marks only what it changes, not every place of the pool (VICTORY_CARD_MARKS=1)"
+            );
+        }
+        on
+    })
 }
 
 fn recover(state: &State, at: usize, len: usize) {
@@ -1435,6 +1529,7 @@ pub fn pool(bytes: u64, combined: bool, paged: bool) -> Option<(u32, usize)> {
         views: 0,
         dead: false,
         places: Vec::new(),
+        ragged: false,
     });
     if id == state.pools.len() {
         state.pools.push(pool);
@@ -1693,8 +1788,7 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
     if let Some(Some(pool)) = state.pools.get_mut(id as usize) {
         pool.views += 1;
         if pool.vram {
-            pool.places.push((at, len));
-            card(pool);
+            place_added(pool, at, len, card_marks());
         }
     }
     STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -1751,9 +1845,7 @@ fn forget(state: &mut State, at: usize, len: usize) -> Vec<(usize, Pool)> {
             if crate::texture::action_memory::on() {
                 tracing::info!(start = from, bytes = to - from, "IBS card unmap");
             }
-            pool.places.retain(|&(place, _)| place != base);
-            pool.places.extend(left.into_iter().flatten());
-            card(pool);
+            place_cut(pool, base, left, card_marks());
         }
         pool.views = pool.views + pieces - 1;
         if pool.dead && pool.views == 0
@@ -2961,5 +3053,368 @@ mod tests {
         // keeping 1w (2,199 MiB) out of monolithic static VRAM.
         assert!(static_card_fits(501 * MIB, 710 * MIB, room_7600m));
         assert!(!static_card_fits(501 * MIB, 2_199 * MIB, room_7600m));
+    }
+}
+
+#[cfg(test)]
+mod marks_model {
+    //! [`place_added`] and [`place_cut`] under a model of what `map`,
+    //! `forget`, `pool_gone` and `pool_to_card` keep of the views and the
+    //! pools, without the driver: the marks with `VICTORY_CARD_MARKS` on are
+    //! the marks with it off after every step.
+    use super::*;
+
+    /// The model's addresses: 128 pages of 64 KiB, two words of [`CARD`]
+    /// that no other test marks (none maps), and these one at a time
+    /// ([`turn`]).
+    const BASE: usize = 1 << 30;
+    const SIZE: usize = 128 * K64;
+    const POOLS: usize = 6;
+
+    fn turn() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        Pool(bool),
+        ToCard(usize),
+        Gone(usize),
+        Map(usize, usize, usize),
+        Unmap(usize, usize),
+    }
+
+    struct Model {
+        pools: Vec<Option<Pool>>,
+        /// Base to length and pool, as `State::views`.
+        views: BTreeMap<usize, (usize, usize)>,
+        quick: bool,
+    }
+
+    impl Model {
+        fn new(quick: bool) -> Model {
+            for word in 0..SIZE / K64 / 64 {
+                CARD[(BASE >> 22) + word].store(0, Ordering::Release);
+            }
+            Model {
+                pools: Vec::new(),
+                views: BTreeMap::new(),
+                quick,
+            }
+        }
+
+        /// `pool`: in the first free slot, of [`POOLS`].
+        fn pool(&mut self, vram: bool) {
+            let id = self
+                .pools
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or(self.pools.len());
+            if id == POOLS {
+                return;
+            }
+            let pool = Some(Pool {
+                vram,
+                paged: false,
+                card: false,
+                demand: false,
+                memory: 0,
+                window: 0,
+                bytes: SIZE as u64,
+                views: 0,
+                dead: false,
+                places: Vec::new(),
+                ragged: false,
+            });
+            if id == self.pools.len() {
+                self.pools.push(pool);
+            } else {
+                self.pools[id] = pool;
+            }
+        }
+
+        /// `pool_to_card`, of a pool that is not paged.
+        fn pool_to_card(&mut self, id: usize) {
+            if let Some(Some(pool)) = self.pools.get_mut(id)
+                && !pool.vram
+                && !pool.dead
+                && pool.views == 0
+            {
+                pool.vram = true;
+            }
+        }
+
+        /// `pool_gone`.
+        fn pool_gone(&mut self, id: usize) {
+            let Some(Some(pool)) = self.pools.get_mut(id) else {
+                return;
+            };
+            pool.dead = true;
+            card(pool);
+            if pool.views == 0 {
+                self.pools[id] = None;
+            }
+        }
+
+        /// `map`, of a pool that is alive: its callers map no other.
+        fn map(&mut self, id: usize, at: usize, len: usize) {
+            if !matches!(self.pools.get(id), Some(Some(pool)) if !pool.dead) {
+                return;
+            }
+            self.forget(at, len);
+            self.views.insert(at, (len, id));
+            if let Some(Some(pool)) = self.pools.get_mut(id) {
+                pool.views += 1;
+                if pool.vram {
+                    place_added(pool, at, len, self.quick);
+                }
+            }
+        }
+
+        /// `forget`.
+        fn forget(&mut self, at: usize, len: usize) {
+            let end = at + len;
+            let first = self
+                .views
+                .range(..=at)
+                .next_back()
+                .filter(|(base, view)| *base + view.0 > at)
+                .map(|(base, _)| *base);
+            let hit: Vec<usize> = first
+                .into_iter()
+                .chain(self.views.range(at + 1..end).map(|(base, _)| *base))
+                .collect();
+            for base in hit {
+                let Some((bytes, id)) = self.views.remove(&base) else {
+                    continue;
+                };
+                let mut pieces = 0;
+                let mut left: [Option<(usize, usize)>; 2] = [None; 2];
+                if base < at {
+                    self.views.insert(base, (at - base, id));
+                    left[0] = Some((base, at - base));
+                    pieces += 1;
+                }
+                if base + bytes > end {
+                    self.views.insert(end, (base + bytes - end, id));
+                    left[1] = Some((end, base + bytes - end));
+                    pieces += 1;
+                }
+                let (from, to) = (base.max(at), (base + bytes).min(end));
+                let Some(Some(pool)) = self.pools.get_mut(id) else {
+                    continue;
+                };
+                if pool.vram {
+                    mark(&CARD, from, to - from, false);
+                    place_cut(pool, base, left, self.quick);
+                }
+                pool.views = pool.views + pieces - 1;
+                if pool.dead && pool.views == 0 {
+                    self.pools[id] = None;
+                }
+            }
+        }
+
+        fn step(&mut self, op: Op) {
+            match op {
+                Op::Pool(vram) => self.pool(vram),
+                Op::ToCard(id) => self.pool_to_card(id),
+                Op::Gone(id) => self.pool_gone(id),
+                Op::Map(id, at, len) => self.map(id, at, len),
+                Op::Unmap(at, len) => self.forget(at, len),
+            }
+        }
+
+        /// The marks of the model's pages.
+        fn marks(&self) -> Vec<bool> {
+            marked(&CARD, BASE, SIZE).collect()
+        }
+
+        /// The marks that the pools alone say, where every place starts and
+        /// ends on 64 KiB pages: the pages of the place of each pool that is
+        /// alone.
+        fn alone_pages(&self) -> Vec<bool> {
+            let mut marks = vec![false; SIZE / K64];
+            for pool in self.pools.iter().flatten().filter(|pool| alone(pool)) {
+                for &(at, len) in &pool.places {
+                    for page in pages(at, len) {
+                        marks[page - (BASE >> 16)] = true;
+                    }
+                }
+            }
+            marks
+        }
+
+        /// What the marks are argued from: a card pool's places are the
+        /// views of it, no other pool has places, and a pool counts its
+        /// views.
+        fn check(&self) {
+            for (id, pool) in self.pools.iter().enumerate() {
+                let Some(pool) = pool else {
+                    continue;
+                };
+                let views: Vec<(usize, usize)> = self
+                    .views
+                    .iter()
+                    .filter(|(_, view)| view.1 == id)
+                    .map(|(&base, view)| (base, view.0))
+                    .collect();
+                assert_eq!(pool.views as usize, views.len());
+                let mut places = pool.places.clone();
+                places.sort_unstable();
+                assert_eq!(places, if pool.vram { views } else { Vec::new() });
+                let whole = pool.places.iter().all(|&(at, len)| !ragged(at, len));
+                assert!(pool.ragged || whole);
+            }
+            assert!(self.views.values().all(|view| self.pools[view.1].is_some()));
+        }
+    }
+
+    fn next(seed: &mut u64) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed >> 11) as usize
+    }
+
+    /// Up to four pages of the model's addresses, one time in eight up to
+    /// thirty-two, on `grid`.
+    fn range(seed: &mut u64, grid: usize) -> (usize, usize) {
+        let cells = SIZE / grid;
+        let most = if next(seed).is_multiple_of(8) { 32 } else { 4 };
+        let first = next(seed) % cells;
+        let n = 1 + next(seed) % (cells - first).min(most * K64 / grid);
+        (BASE + first * grid, n * grid)
+    }
+
+    /// `ops` steps, half of their ranges on `grid` and half on 64 KiB pages.
+    fn script(mut seed: u64, grid: usize, ops: usize) -> Vec<Op> {
+        (0..ops)
+            .map(|_| {
+                let grid = [K64, grid][next(&mut seed) % 2];
+                let id = next(&mut seed) % POOLS;
+                let (at, len) = range(&mut seed, grid);
+                match next(&mut seed) % 16 {
+                    0 => Op::Pool(!next(&mut seed).is_multiple_of(4)),
+                    1 => Op::ToCard(id),
+                    2 => Op::Gone(id),
+                    3..=6 => Op::Unmap(at, len),
+                    _ => Op::Map(id, at, len),
+                }
+            })
+            .collect()
+    }
+
+    /// The marks after each step of `ops`.
+    fn run(ops: &[Op], quick: bool, whole: bool) -> Vec<Vec<bool>> {
+        let mut model = Model::new(quick);
+        ops.iter()
+            .map(|&op| {
+                model.step(op);
+                model.check();
+                let marks = model.marks();
+                if whole {
+                    assert_eq!(marks, model.alone_pages(), "after {op:?}, quick {quick}");
+                }
+                marks
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_quick_marks_are_the_marks_of_before() {
+        let _turn = turn();
+        for seed in 1..=24u64 {
+            for grid in [K64, PTE] {
+                let ops = script(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15), grid, 4000);
+                let before = run(&ops, false, grid == K64);
+                let quick = run(&ops, true, grid == K64);
+                if let Some(step) = before.iter().zip(&quick).position(|(a, b)| a != b) {
+                    panic!(
+                        "seed {seed}, grid {grid}: other marks after step {step}, {:?}",
+                        ops[step]
+                    );
+                }
+            }
+        }
+    }
+
+    fn card_pool() -> Pool {
+        let mut model = Model::new(false);
+        model.pool(true);
+        model.pools.remove(0).unwrap()
+    }
+
+    /// Which changes leave the other places' marks as they are: a mark set
+    /// by hand on a place that is not the new one stays only then.
+    #[test]
+    fn only_a_pool_not_alone_and_never_ragged_keeps_its_marks() {
+        let by_hand = |pool: &mut Pool, at: usize, len: usize, quick: bool| {
+            mark(&CARD, BASE, K64, true);
+            place_added(pool, at, len, quick);
+            marked(&CARD, BASE, K64).all(|on| on)
+        };
+        let _turn = turn();
+        let mut pool = card_pool();
+        // The first place: alone, marked.
+        place_added(&mut pool, BASE, K64, true);
+        assert!(marked(&CARD, BASE, K64).all(|on| on));
+        // The second: not alone any more, both unmarked.
+        place_added(&mut pool, BASE + 2 * K64, K64, true);
+        assert!(!marked(&CARD, BASE, 3 * K64).any(|on| on));
+        // From here on it stays not alone: only the new place is marked.
+        assert!(by_hand(&mut pool, BASE + 4 * K64, K64, true));
+        assert!(!marked(&CARD, BASE + 4 * K64, K64).any(|on| on));
+        // Without the switch all are marked again.
+        assert!(!by_hand(&mut pool, BASE + 6 * K64, K64, false));
+        // What forget leaves of a place needs no marks either.
+        mark(&CARD, BASE, K64, true);
+        place_cut(&mut pool, BASE + 6 * K64, [None, None], true);
+        assert!(marked(&CARD, BASE, K64).all(|on| on));
+        place_cut(&mut pool, BASE + 4 * K64, [None, None], false);
+        assert!(!marked(&CARD, BASE, K64).any(|on| on));
+        // A place off the 64 KiB grid: all are marked again from then on.
+        assert!(!by_hand(&mut pool, BASE + 8 * K64, PTE, true));
+        assert!(!by_hand(&mut pool, BASE + 10 * K64, K64, true));
+    }
+
+    /// `forget` unmarks whole pages: a cut off the 64 KiB grid unmarks a
+    /// page of what it leaves, which is marked again while the pool is
+    /// alone.
+    #[test]
+    fn a_cut_off_the_grid_leaves_the_rest_marked() {
+        let _turn = turn();
+        for quick in [false, true] {
+            let mut model = Model::new(quick);
+            model.pool(true);
+            model.map(0, BASE, 2 * K64);
+            model.forget(BASE + K64 + PTE, K64 - PTE);
+            model.check();
+            assert!(marked(&CARD, BASE, K64 + PTE).all(|on| on), "quick {quick}");
+        }
+    }
+
+    /// Two pools on one 64 KiB page: the page's mark is that of the pool
+    /// marked last, so a pool with a ragged place has all its places marked
+    /// at each change, as before.
+    #[test]
+    fn a_ragged_pool_is_marked_again_over_another_pools_mark() {
+        let _turn = turn();
+        for quick in [false, true] {
+            let mut model = Model::new(quick);
+            model.pool(true);
+            model.pool(true);
+            model.map(0, BASE, K64);
+            model.map(0, BASE + 2 * K64, K64 / 2);
+            model.map(1, BASE + 2 * K64 + K64 / 2, K64 / 2);
+            assert!(
+                marked(&CARD, BASE + 2 * K64, K64).all(|on| on),
+                "quick {quick}"
+            );
+            model.map(0, BASE + 4 * K64, K64);
+            model.check();
+            assert!(!marked(&CARD, BASE, 5 * K64).any(|on| on), "quick {quick}");
+        }
     }
 }
