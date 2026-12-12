@@ -84,6 +84,17 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(defs_by_name["VICTORY_HW_RT_COMPACT"].default, "auto")
         self.assertEqual(defs_by_name["VICTORY_HW_RT_LEAN_BUILDER"].default, "1")
 
+        for key in (
+            "VICTORY_TITLE_VRAM_MB",
+            "VICTORY_STATIC_VRAM",
+            "VICTORY_TEXTURE_ROOM_PERCENT",
+            "VICTORY_TEXTURE_ROOM_CAP_PERCENT",
+            "VICTORY_TEXTURE_KEEP",
+        ):
+            item = next(entry for entry in display if entry.key == key)
+            self.assertEqual(item.group, "Performance & Memory")
+            self.assertFalse(item.rewarms_pipelines)
+            self.assertEqual(item.default_value, "")
     def test_proton_is_a_launcher_only_text_setting(self) -> None:
         proton = next(item for item in build_display_settings([]) if item.key == "PROTON")
         self.assertEqual(proton.kind, "text")

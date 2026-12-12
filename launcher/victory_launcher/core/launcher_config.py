@@ -44,7 +44,11 @@ class LauncherConfig:
     use_distrobox_for_build: bool = False
     nix_shell_file: str = ""
     declined_hardware_signature: str = ""
+    declined_recommendation_revision: int = 0
+    acknowledged_low_vram_notice_revision: int = 0
+    last_launcher_version: str = ""
     gamescope: dict[str, object] = field(default_factory=dict)
+    benchmark: dict[str, object] = field(default_factory=dict)
     revert_origin_branches: dict[str, str] = field(default_factory=dict)
     extra: dict[str, object] = field(default_factory=dict)
 
@@ -71,7 +75,11 @@ class LauncherConfig:
             "use_distrobox_for_build",
             "nix_shell_file",
             "declined_hardware_signature",
+            "declined_recommendation_revision",
+            "acknowledged_low_vram_notice_revision",
+            "last_launcher_version",
             "gamescope",
+            "benchmark",
             "revert_origin_branches",
         }
         extra = {k: v for k, v in raw.items() if k not in known_keys}
@@ -81,13 +89,26 @@ class LauncherConfig:
             if isinstance(raw_reverts, dict)
             else {}
         )
+        def _int_field(name: str) -> int:
+            val = raw.get(name, 0)
+            if isinstance(val, bool):
+                return 0
+            try:
+                return max(0, int(val))
+            except (TypeError, ValueError):
+                return 0
+
         return cls(
             repo_path=str(raw.get("repo_path", "") or ""),
             distrobox_name=str(raw.get("distrobox_name", "") or ""),
             use_distrobox_for_build=bool(raw.get("use_distrobox_for_build", False)),
             nix_shell_file=raw["nix_shell_file"] if isinstance(raw.get("nix_shell_file"), str) else "",
             declined_hardware_signature=str(raw.get("declined_hardware_signature", "") or ""),
+            declined_recommendation_revision=_int_field("declined_recommendation_revision"),
+            acknowledged_low_vram_notice_revision=_int_field("acknowledged_low_vram_notice_revision"),
+            last_launcher_version=str(raw.get("last_launcher_version", "") or ""),
             gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
+            benchmark=dict(raw["benchmark"]) if isinstance(raw.get("benchmark"), dict) else {},
             revert_origin_branches=revert_map,
             extra=extra,
         )
@@ -102,8 +123,16 @@ class LauncherConfig:
         payload["use_distrobox_for_build"] = self.use_distrobox_for_build
         payload["nix_shell_file"] = self.nix_shell_file
         payload["declined_hardware_signature"] = self.declined_hardware_signature
+        if self.declined_recommendation_revision:
+            payload["declined_recommendation_revision"] = self.declined_recommendation_revision
+        if self.acknowledged_low_vram_notice_revision:
+            payload["acknowledged_low_vram_notice_revision"] = self.acknowledged_low_vram_notice_revision
+        if self.last_launcher_version:
+            payload["last_launcher_version"] = self.last_launcher_version
         if self.gamescope:
             payload["gamescope"] = dict(self.gamescope)
+        if self.benchmark:
+            payload["benchmark"] = dict(self.benchmark)
         if self.revert_origin_branches:
             payload["revert_origin_branches"] = dict(self.revert_origin_branches)
         tmp = cfg_path.with_suffix(".json.tmp")

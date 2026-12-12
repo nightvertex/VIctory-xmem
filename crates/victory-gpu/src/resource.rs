@@ -702,6 +702,40 @@ pub(crate) struct PlacedFootprint {
     row_pitch: u32,
 }
 
+pub(crate) struct ReadBackLayout {
+    pub(crate) row: usize,
+    pub(crate) rows: usize,
+    pub(crate) depth: usize,
+    pub(crate) title_bytes: usize,
+    host_pitch: usize,
+    title_pitch: usize,
+    title_slice_pitch: usize,
+}
+
+impl ReadBackLayout {
+    /// Copies the written rows out of a mapped host readback.
+    ///
+    /// SAFETY: `source` holds the host footprint and `title` holds at least
+    /// `title_bytes` writable bytes. The two ranges do not overlap.
+    pub(crate) unsafe fn copy_rows(&self, source: *const u8, title: *mut u8) {
+        for slice in 0..self.depth {
+            let host_slice = slice * self.host_pitch * self.rows;
+            let title_slice = slice * self.title_slice_pitch;
+            for row in 0..self.rows {
+                // SAFETY: both pitches and the covered extent were checked
+                // when the readback was recorded.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.add(host_slice + row * self.host_pitch),
+                        title.add(title_slice + row * self.title_pitch),
+                        self.row,
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl PlacedFootprint {
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
@@ -711,24 +745,251 @@ impl PlacedFootprint {
         Some(u64::from(self.row_pitch) * lines.saturating_sub(1) + last)
     }
 
-    /// For a read back through a host buffer: this footprint at offset 0
-    /// with its rows pitched as the host wants them (multiples of 256
-    /// bytes), then the bytes that buffer needs, the bytes of a row, the
-    /// rows, and the title's own pitch.
-    pub(crate) fn host_rows(&self) -> Option<(PlacedFootprint, [u64; 4])> {
-        let (element, block) = element(self.format)?;
-        let lines = (u64::from(self.height).div_ceil(block) * u64::from(self.depth)).max(1);
-        let row = u64::from(self.width).div_ceil(block) * element;
-        let pitch = row.max(1).next_multiple_of(256);
+    /// The host buffer need only hold the copied region. The title still
+    /// addresses it with the original footprint's row and slice pitches.
+    pub(crate) fn host_rows(
+        &self,
+        source_box: Option<(u32, [u32; 3])>,
+    ) -> Option<(PlacedFootprint, u64, ReadBackLayout)> {
+        let (block_bytes, block) = element(self.format)?;
+        // A copy between compressed and uncompressed formats uses different
+        // block grids. It keeps the title's declared destination footprint.
+        let [width, height, depth] = source_box
+            .filter(|&(format, _)| element(format) == Some((block_bytes, block)))
+            .map_or([self.width, self.height, self.depth], |(_, extent)| extent);
+        if [width, height, depth].contains(&0)
+            || width > self.width
+            || height > self.height
+            || depth > self.depth
+        {
+            return None;
+        }
+        let row = usize::try_from(u64::from(width).div_ceil(block) * block_bytes).ok()?;
+        let rows = usize::try_from(u64::from(height).div_ceil(block)).ok()?;
+        let title_rows = usize::try_from(u64::from(self.height).div_ceil(block)).ok()?;
+        let title_pitch = self.row_pitch as usize;
+        if title_pitch < row {
+            return None;
+        }
+        let slices = depth as usize;
+        let host_pitch = row.checked_next_multiple_of(256)?;
+        let size = host_pitch.checked_mul(rows)?.checked_mul(slices)?;
+        let title_slice_pitch = title_pitch.checked_mul(title_rows)?;
+        let title_bytes = title_slice_pitch
+            .checked_mul(slices - 1)?
+            .checked_add(title_pitch.checked_mul(rows - 1)?)?
+            .checked_add(row)?;
         let host = PlacedFootprint {
             offset: 0,
-            row_pitch: u32::try_from(pitch).ok()?,
+            width,
+            height,
+            depth,
+            row_pitch: u32::try_from(host_pitch).ok()?,
             ..*self
         };
-        Some((host, [pitch * lines, row, lines, u64::from(self.row_pitch)]))
+        let layout = ReadBackLayout {
+            row,
+            rows,
+            depth: slices,
+            title_bytes,
+            host_pitch,
+            title_pitch,
+            title_slice_pitch,
+        };
+        Some((host, size as u64, layout))
     }
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+#[cfg(test)]
+mod readback_layout_tests {
+    use super::PlacedFootprint;
+
+    #[test]
+    fn boxed_readback_preserves_title_rows_slices_and_padding() {
+        let title = PlacedFootprint {
+            offset: 1024,
+            format: 28,
+            width: 80,
+            height: 5,
+            depth: 3,
+            row_pitch: 384,
+        };
+        let (host, size, layout) = title.host_rows(Some((28, [3, 2, 2]))).unwrap();
+        assert_eq!(
+            (host.offset, host.width, host.height, host.depth),
+            (0, 3, 2, 2)
+        );
+        assert_eq!(size, 1024);
+        assert_eq!(layout.title_bytes, 2316);
+        let mut mapped = vec![0u8; size as usize];
+        let mut destination = vec![0xa5u8; title.bytes().unwrap() as usize];
+        let mut expected = destination.clone();
+        for (row, start) in [0, 384, 1920, 2304].into_iter().enumerate() {
+            let value = row as u8 + 1;
+            mapped[row * 256..row * 256 + 12].fill(value);
+            expected[start..start + 12].fill(value);
+        }
+        // SAFETY: the two independent test allocations hold the full
+        // mapped host footprint and the title footprint.
+        unsafe { layout.copy_rows(mapped.as_ptr(), destination.as_mut_ptr()) };
+        assert_eq!(destination, expected);
+        assert!(title.host_rows(Some((28, [81, 5, 3]))).is_none());
+
+        let (host, size, layout) = title.host_rows(None).unwrap();
+        assert_eq!((host.row_pitch, size), (512, 7680));
+        assert_eq!(layout.title_bytes as u64, title.bytes().unwrap());
+    }
+
+    #[test]
+    fn boxed_bc_readback_counts_block_rows() {
+        let title = PlacedFootprint {
+            offset: 0,
+            format: 71,
+            width: 16,
+            height: 16,
+            depth: 1,
+            row_pitch: 256,
+        };
+        let (_, size, layout) = title.host_rows(Some((71, [8, 8, 1]))).unwrap();
+        assert_eq!(
+            (layout.row, layout.rows, size, layout.title_bytes),
+            (16, 2, 512, 272)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "copies a box from a nonzero mip and array slice on D3D12"]
+    fn boxed_readback_uses_the_copied_gpu_extent() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let host = crate::host::host().expect("a D3D12 device");
+        let texture_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 16,
+            Height: 8,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: the initialized description defines a 2D array.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &texture_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut texture,
+            )
+        }
+        .unwrap();
+        let texture = texture.unwrap();
+        let (upload, mapped) = host.upload_buffer(1024).unwrap();
+        let pixel = |x: u8, y: u8| [x, y, 0x7e, 0xff];
+        for y in 0..4 {
+            for x in 0..8 {
+                // SAFETY: each four-byte pixel fits within the mapped row.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        pixel(x as u8, y as u8).as_ptr(),
+                        mapped.add(y * 256 + x * 4),
+                        4,
+                    );
+                }
+            }
+        }
+
+        let title = PlacedFootprint {
+            offset: 0,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
+            width: 8,
+            height: 4,
+            depth: 1,
+            row_pitch: 64,
+        };
+        let (footprint, bytes, layout) = title.host_rows(Some((title.format, [3, 2, 1]))).unwrap();
+        let readback = host.read_back_buffer(bytes).unwrap();
+        let subresource = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the location borrows a live resource for recording.
+            pResource: unsafe { std::mem::transmute_copy(&texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 3,
+            },
+        };
+        let rows = |buffer: &ID3D12Resource, footprint: PlacedFootprint| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: the location borrows a live resource for recording.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: footprint.offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: footprint.width,
+                        Height: footprint.height,
+                        Depth: footprint.depth,
+                        RowPitch: footprint.row_pitch,
+                    },
+                },
+            },
+        };
+        let upload_rows = rows(
+            &upload,
+            PlacedFootprint {
+                row_pitch: 256,
+                ..title
+            },
+        );
+        let readback_rows = rows(&readback, footprint);
+        let crop = D3D12_BOX {
+            left: 2,
+            top: 1,
+            front: 0,
+            right: 5,
+            bottom: 3,
+            back: 1,
+        };
+        let list = host.new_list().unwrap();
+        // SAFETY: all three resources are live with enough space and the
+        // texture is transitioned between the two copies.
+        unsafe {
+            list.list.CopyTextureRegion(&subresource, 0, 0, 0, &upload_rows, None);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyTextureRegion(&readback_rows, 0, 0, 0, &subresource, Some(&crop));
+        }
+
+        let mut actual = [0xa5; 256];
+        list.defer_read_back(readback, actual.as_mut_ptr(), layout);
+        list.close();
+        host.execute(&[&list]);
+        let mut expected = [0xa5; 256];
+        for y in 0..2 {
+            for x in 0..3 {
+                let at = y * 64 + x * 4;
+                expected[at..at + 4].copy_from_slice(&pixel((x + 2) as u8, (y + 1) as u8));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}
 
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,

@@ -37,6 +37,7 @@ Runner = Callable[[HostCommand], tuple[int, str]]
 
 _HIGHLIGHT_RE = re.compile(
     r"(unhandled exception|unhandled page fault|page fault|segmentation fault|sigsegv|sigabrt|"
+    r"title hang watchdog:|hang watch:|"
     r"panicked at|\bpanic\b|fatal|device[_ ]lost|vk_error|gpu reset|ring \S+ timeout|"
     r"amdgpu.*(?:error|fault|timeout|reset)|out of memory|oom-kill|killed process|core dumped|"
     r"\bstop:|the game is built from an older version|not enough free memory|exited with code [1-9]|no game:|^err:|\berror:)",
@@ -50,6 +51,7 @@ _DRM_PANIC_REGISTRATION_RE = re.compile(
 
 
 _PLAY_EXIT_RE = re.compile(r"=== VIctory Play(?: \(gamescope\))? exited with code [1-9][0-9]* ===", re.IGNORECASE)
+_WINE_EXIT_RE = re.compile(r"^Wine exited with code [1-9][0-9]*\b", re.IGNORECASE)
 
 
 _SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
@@ -386,17 +388,26 @@ def _gpu_incident_title(
 def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
-    # a launcher exit status is a symptom; prefer an actual preceding error
+    # Launcher and Wine exit-code lines are generic wrappers; prefer an actual preceding error.
     first_idx, first = next(
         (
             (i, line)
             for i in range(len(report.highlights) - 1, -1, -1)
             if not _PLAY_EXIT_RE.fullmatch((line := report.highlights[i]).strip())
+            and not _WINE_EXIT_RE.match(line.strip())
         ),
-        (len(report.highlights) - 1, report.highlights[-1]) if report.highlights else (0, ""),
+        next(
+            (
+                (i, line)
+                for i in range(len(report.highlights) - 1, -1, -1)
+                if not _PLAY_EXIT_RE.fullmatch((line := report.highlights[i]).strip())
+            ),
+            (len(report.highlights) - 1, report.highlights[-1]) if report.highlights else (0, ""),
+        ),
     )
     first, title_text = _gpu_incident_title(first, report.highlights, index=first_idx)
-    title += (title_text[:80] + "…") if len(title_text) > 80 else (title_text or "describe what happened")
+    title_text = title_text.strip()
+    title += (title_text[:110] + "…") if len(title_text) > 110 else (title_text or "describe what happened")
 
     def body_for(n_highlights: int) -> str:
         rows = "\n".join(f"| {k} | {v.replace('|', '/')} |" for k, v in report.summary.items())

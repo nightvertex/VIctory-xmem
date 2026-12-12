@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -484,6 +484,11 @@ pub(crate) fn fence_completed() -> u64 {
     unsafe { h.fence.GetCompletedValue() }
 }
 
+// A removed D3D12 device reports the maximum fence value, not completion.
+fn fence_completion_proven(completed: u64, target: u64, device_ok: bool) -> bool {
+    device_ok && completed != u64::MAX && target != 0 && completed >= target
+}
+
 /// Blocks until `Host::fence` reaches `target` (which must already have been
 /// signalled, i.e. `target <= fence_sent()`). Returns `false` if the device
 /// was removed or the wait failed.
@@ -500,15 +505,25 @@ pub(crate) fn wait_fence(target: u64) -> bool {
     // SAFETY: `h.fence` and `h.device` are live; passing a null `HANDLE`
     // blocks the calling thread until `h.fence >= target`.
     unsafe {
-        if h.fence.GetCompletedValue() >= target {
-            return true;
-        }
-        if h.device.GetDeviceRemovedReason().is_err() {
+        let completed = h.fence.GetCompletedValue();
+        let device_ok = h.device.GetDeviceRemovedReason().is_ok();
+        if completed == u64::MAX || !device_ok {
             return false;
         }
-        h.fence
+        if fence_completion_proven(completed, target, device_ok) {
+            return true;
+        }
+        if h.fence
             .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE::default())
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        fence_completion_proven(
+            h.fence.GetCompletedValue(),
+            target,
+            h.device.GetDeviceRemovedReason().is_ok(),
+        )
     }
 }
 
@@ -1998,8 +2013,17 @@ static PRELUDE_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
 pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-fn take_prelude(host: &Host) -> Option<Pooled> {
+// The removal sentinel is not a completed fence, including for preludes.
+fn prelude_completed(host: &Host) -> u64 {
     let completed = unsafe { host.fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        fail(format_args!("host GPU removed before prelude reuse"));
+    }
+    completed
+}
+
+fn take_prelude(host: &Host) -> Option<Pooled> {
+    let completed = prelude_completed(host);
     let taken = {
         let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter()
@@ -2034,7 +2058,7 @@ fn take_preludes(host: &Host, count: usize) -> Vec<(Pooled, bool)> {
     if count == 0 {
         return Vec::new();
     }
-    let completed = unsafe { host.fence.GetCompletedValue() };
+    let completed = prelude_completed(host);
     let mut out = Vec::with_capacity(count);
     {
         let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2354,11 +2378,30 @@ impl JointBefore {
     }
 }
 
+/// Wine's D3D12 backend supports RADV-specific barrier optimizations.
+pub(crate) fn is_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: look up an export in the already-loaded ntdll.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null()
+                && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
 /// Whether the host runtime accepts `RENDER_TARGET` / `DEPTH_STENCIL_*`
 /// access flags inside a `D3D12_GLOBAL_BARRIER` (vkd3d-proton/RADV: yes,
 /// keeping narrow CB/DB flush scoping; native Windows `D3D12Core.dll`: no,
 /// rejects with `E_INVALIDARG`, requiring `D3D12_BARRIER_ACCESS_COMMON`).
 fn global_rt_ds_access_supported(host: &Host) -> bool {
+    // Native D3D12 rejects this access combination. Do not record an
+    // invalid probe that also leaves errors in the debug message queue.
+    if !is_wine() {
+        return false;
+    }
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         let probe = (|| -> windows::core::Result<()> {
@@ -3502,7 +3545,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, crate::resource::ReadBackLayout)>,
     after_gpu: Vec<Box<dyn Fn() + Send>>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
@@ -3606,6 +3649,9 @@ fn relay_spent(which: usize, from: crate::clock::Instant) -> crate::clock::Insta
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
+    if completed == u64::MAX {
+        return 0;
+    }
     line.iter()
         .position(|f| f.is_some_and(|f| f > completed))
         .unwrap_or(line.len())
@@ -3625,7 +3671,8 @@ mod relay_tests {
         assert_eq!(landable(&line, 4), 0);
         assert_eq!(landable(&line, 5), 3);
         assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
+        assert_eq!(landable(&line, u64::MAX), 0);
+        assert_eq!(landable(&[None, None], u64::MAX), 0);
         // Signals with no flight ahead land at once; behind one they wait.
         assert_eq!(landable(&[None, None], 0), 2);
         assert_eq!(landable(&[None, Some(9), None], 8), 1);
@@ -4333,9 +4380,7 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
     }
     let mut written: Vec<(usize, usize)> = Vec::new();
     written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-    written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-        (at, at + rows.saturating_sub(1) * pitch + row)
-    }));
+    written.extend(deferred.backs.iter().map(|(_, at, layout)| (*at, at + layout.title_bytes)));
     drop(deferred);
     if !joinable_precheck(next) {
         return false;
@@ -4343,9 +4388,12 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
     for list in ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-            (at, at + rows.saturating_sub(1) * pitch + row)
-        }));
+        written.extend(
+            deferred
+                .backs
+                .iter()
+                .map(|(_, at, layout)| (*at, at + layout.title_bytes)),
+        );
     }
     written.retain(|&(from, to)| from < to);
     join_ranges(&mut written, std::iter::empty::<(usize, usize)>());
@@ -4599,6 +4647,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    // Report outside the line lock; do not drain any items.
+                    break Err(u64::MAX);
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -4619,17 +4671,22 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items),
             Err(target) => {
+                if target == u64::MAX {
+                    fail(format_args!("host GPU removed before flight landing"));
+                }
                 let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        WaitForSingleObject(event, INFINITE)
                     })
                 };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                match waited {
+                    Ok(WAIT_OBJECT_0) => {}
+                    Ok(status) => fail(format_args!("host relay fence wait failed ({status:?})")),
+                    Err(e) => fail(format_args!("host relay fence event failed ({e})")),
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -4770,6 +4827,8 @@ mod rtbench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;
 mod send;
+#[cfg(test)]
+mod core_tests;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
@@ -4888,7 +4947,7 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
-    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+    for (buffer, at, layout) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -4896,27 +4955,21 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(
-                        from.add(line * row.next_multiple_of(256)),
-                        (*at as *mut u8).add(line * pitch),
-                        *row,
-                    );
-                }
+                layout.copy_rows(from, *at as *mut u8);
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
+                if walls_trace() && layout.rows == 1 && layout.depth == 1 && layout.row <= 96 {
                     let mut values = [0f32; 24];
                     std::ptr::copy_nonoverlapping(
                         from,
                         values.as_mut_ptr().cast::<u8>(),
-                        *row & !3,
+                        layout.row & !3,
                     );
                     tracing::info!(
                         frame = crate::frame::current(),
                         to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
+                        bytes = layout.row,
+                        values = ?&values[..layout.row / 4],
                         "walls trace: a read-back lands in title memory"
                     );
                 }
@@ -5177,6 +5230,13 @@ impl Host {
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
     fn card_before(&self) -> Option<CardPlan> {
+        self.card_before_with(send::take)
+    }
+
+    fn card_before_with(
+        &self,
+        take: impl FnOnce(&Host, &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)]) -> Option<send::Own>,
+    ) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
@@ -5185,7 +5245,7 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = send::take(self, &dirty);
+        let own = take(self, &dirty);
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -5236,6 +5296,23 @@ impl Host {
             fail(format_args!(
                 "host copies in the card's memory could not be brought up to date ({e})"
             ));
+        }
+        // Allocation failure leaves the copy reading mutable CPU staging.
+        // Complete that copy before the caller can prepare another generation.
+        if own.is_none() {
+            let completed = unsafe {
+                (|| -> windows::core::Result<bool> {
+                    let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    self.queue.Signal(&fence, 1)?;
+                    fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())?;
+                    Ok(fence_completion_proven(
+                        fence.GetCompletedValue(), 1, self.device.GetDeviceRemovedReason().is_ok(),
+                    ))
+                })()
+            };
+            if !matches!(completed, Ok(true)) {
+                fail(format_args!("card staging fallback completion unproven ({completed:?})"));
+            }
         }
         Some(CardPlan {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
@@ -5862,13 +5939,16 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
-            if signalled.is_ok() {
-                FENCE_SENT.fetch_max(*submitted, Ordering::Release);
-                for list in runs {
-                    let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
-                    if (ua | uu | aa | au) != 0 {
-                        crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
-                    }
+            if let Err(e) = signalled {
+                fail(format_args!(
+                    "a submission sent ahead could not be followed by a signal ({e})"
+                ));
+            }
+            FENCE_SENT.fetch_max(*submitted, Ordering::Release);
+            for list in runs {
+                let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
+                if (ua | uu | aa | au) != 0 {
+                    crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -5876,15 +5956,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
-            preludes_sent(pooled, *submitted, unsafe {
-                self.fence.GetCompletedValue()
-            });
+            preludes_sent(pooled, *submitted, prelude_completed(self));
             stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!(
-                    "a submission sent ahead could not be followed by a signal ({e})"
-                ));
-            }
             split.part(split::SEND);
             for list in runs {
                 texture_back_ranges.extend(
@@ -5942,17 +6015,32 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    WaitForSingleObject(self.event, INFINITE);
+                    let status = WaitForSingleObject(self.event, INFINITE);
                     stood(sent_at);
                     working(true);
+                    if status != WAIT_OBJECT_0 {
+                        fail(format_args!("host submission wait failed ({status:?})"));
+                    }
                 }
-                Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                Err(e) => fail(format_args!("host submission not waited for ({e})")),
             }
         }
+        // Prove completion before publishing FINISHED or recycling resources.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let device_ok = unsafe { self.device.GetDeviceRemovedReason() }.is_ok();
+        if !fence_completion_proven(completed, *submitted, device_ok) {
+            fail(format_args!(
+                "host GPU completion unproven for {} lists (target {}, completed {}, device_ok {}){}{}",
+                runs.len(),
+                *submitted,
+                completed,
+                device_ok,
+                self.removal_data(runs),
+                last_notes(runs)
+            ));
+        }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        preludes_sent(pooled, *submitted, completed);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -5993,15 +6081,6 @@ impl Host {
                 ?pipelines,
                 "slow host submission"
             );
-        }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
         }
         submitting(3, runs.len());
         stage.next("submit: telling the title");
@@ -7496,19 +7575,18 @@ impl HostList {
         write_len as u64
     }
 
-    /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
-    /// to title memory at `dst`, pitched `pitch`. The buffer lives until
-    /// the list is reset.
+    /// Once the list has run, copy the written rows from `buffer` to the
+    /// title's original footprint at `dst`. The buffer lives until the list
+    /// is reset.
     pub(crate) fn defer_read_back(
         &self,
         buffer: ID3D12Resource,
         dst: *mut u8,
-        [row, rows, pitch]: [usize; 3],
+        layout: crate::resource::ReadBackLayout,
     ) {
         self.deferred()
             .backs
-            .push((buffer, dst as usize, [row, rows, pitch]));
+            .push((buffer, dst as usize, layout));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

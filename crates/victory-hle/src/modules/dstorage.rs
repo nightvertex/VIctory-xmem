@@ -78,6 +78,7 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 type Out = *mut *mut c_void;
 
@@ -851,7 +852,7 @@ fn work(scheduler: &'static Scheduler) {
         if std::mem::take(&mut woken) {
             lanes.batches.wakes_taken += u64::from(job.is_some());
         }
-        let Some(mut job) = job else {
+        let Some(job) = job else {
             IDLE_WORKERS.fetch_add(1, Ordering::Relaxed);
             lanes = scheduler
                 .work
@@ -863,26 +864,48 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
-        let started = std::time::Instant::now();
-        let traced = Traced::start(&job);
-        let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute_with_queued(&job.request, &mut job.queued);
-        let _ = job.queued.take();
-        reading.end();
-        walls_request(&job.request, &result, started);
-        stream_log::request(&job, started, &result);
-        if let Some(traced) = traced {
-            traced.end(&job, &result);
-        }
-        drop(job.file.take());
-        lanes = scheduler.lock();
-        lanes.finish(&job, result);
-        lanes.count(&job, started);
-        if std::mem::take(&mut lanes.starved) {
-            scheduler.work.notify_all();
-        }
-        scheduler.finished.notify_all();
+        lanes = run_job(scheduler, job, execute_with_queued);
     }
+}
+
+/// Completes the queue entry even if a Rust panic interrupts decoding or
+/// landing. The scheduler lock stays free while the request runs.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: impl FnOnce(&Request, &mut Option<victory_gpu::Queued>) -> Result<(), HRESULT>,
+) -> MutexGuard<'a, Lanes> {
+    let started = std::time::Instant::now();
+    let traced = Traced::start(&job);
+    let reading = victory_gpu::timeline::span("streaming: a request");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&job.request, &mut job.queued)
+    }))
+    .unwrap_or_else(|_| {
+        tracing::error!(
+            lane = job.lane,
+            sequence = job.seq,
+            tag = job.request.tag,
+            "dstorage: a worker panicked while reading or landing a request",
+        );
+        Err(E_FAIL)
+    });
+    let _ = job.queued.take();
+    reading.end();
+    walls_request(&job.request, &result, started);
+    stream_log::request(&job, started, &result);
+    if let Some(traced) = traced {
+        traced.end(&job, &result);
+    }
+    drop(job.file.take());
+    let mut lanes = scheduler.lock();
+    lanes.finish(&job, result);
+    lanes.count(&job, started);
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    lanes
 }
 
 impl Lanes {
@@ -2823,6 +2846,40 @@ mod tests {
             .unwrap()
             .unsubmitted
             .push(Command::Status(status));
+    }
+
+    #[test]
+    fn panicking_job_releases_staging_and_reports_failure() {
+        let mut pending = lanes(64);
+        pending.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(2).cast::<Instance<StatusArray>>();
+        read(&mut pending, 0, ZLIB, 64);
+        status_in(&mut pending, 0, array, 0);
+        read(&mut pending, 0, ZLIB, 64);
+        status_in(&mut pending, 0, array, 1);
+        pending.submit(0, false);
+        let first = pending.start().unwrap();
+        assert_eq!(pending.staged, 64);
+        assert!(pending.start().is_none());
+
+        let scheduler = Scheduler {
+            lanes: Mutex::new(pending),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        let mut pending = run_job(&scheduler, first, |_, _| panic!("injected decoder failure"));
+        assert_eq!(pending.staged, 0);
+        assert!(pending.lanes[&0].running.is_empty());
+        assert_eq!(result(array.cast(), 0), E_FAIL);
+        assert_eq!(result(array.cast(), 1), E_PENDING);
+
+        let next = pending.start().unwrap();
+        drop(pending);
+        let pending = run_job(&scheduler, next, |_, _| Ok(()));
+        assert_eq!(pending.staged, 0);
+        assert!(pending.lanes[&0].running.is_empty());
+        assert_eq!(result(array.cast(), 1), S_OK);
+        assert_eq!(release(array), 0);
     }
 
     /// The title's batches, one per queue, start in the order they were

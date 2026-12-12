@@ -919,15 +919,25 @@ pub(super) fn record_sized(
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             )]),
-            Around::Named(precise, _) => crate::waits::record_buffer(
-                precise,
-                dst,
-                if renew.is_some() {
-                    &crate::waits::CLAMPED_RENEWED
+            Around::Named(precise, _) => {
+                if renew.is_some() && !crate::host::is_wine() {
+                    // Scratch arguments and the renewed budget are different
+                    // resources. Native D3D12 requires UAV access for a
+                    // compute sync; publish the budget with a global barrier.
+                    crate::waits::record(precise, &crate::waits::COMPUTE_UAV);
+                    crate::waits::record_buffer(precise, dst, &crate::waits::CLAMPED);
                 } else {
-                    &crate::waits::CLAMPED
-                },
-            ),
+                    crate::waits::record_buffer(
+                        precise,
+                        dst,
+                        if renew.is_some() {
+                            &crate::waits::CLAMPED_RENEWED
+                        } else {
+                            &crate::waits::CLAMPED
+                        },
+                    );
+                }
+            }
         }
     }
     #[cfg(feature = "diagnostics")]

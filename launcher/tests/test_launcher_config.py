@@ -21,6 +21,9 @@ class LauncherConfigTests(unittest.TestCase):
             cfg = LauncherConfig.load(cfg_file)
             self.assertEqual(cfg.repo_path, "/a/b")
             cfg.declined_hardware_signature = "deadbeef12345678"
+            cfg.declined_recommendation_revision = 2
+            cfg.acknowledged_low_vram_notice_revision = 2
+            cfg.last_launcher_version = "0.3.1"
             cfg.distrobox_name = "development"
             cfg.use_distrobox_for_build = True
             cfg.nix_shell_file = "dev shell/shell.nix"
@@ -28,10 +31,31 @@ class LauncherConfigTests(unittest.TestCase):
 
             reloaded = LauncherConfig.load(cfg_file)
             self.assertEqual(reloaded.declined_hardware_signature, "deadbeef12345678")
+            self.assertEqual(reloaded.declined_recommendation_revision, 2)
+            self.assertEqual(reloaded.acknowledged_low_vram_notice_revision, 2)
+            self.assertEqual(reloaded.last_launcher_version, "0.3.1")
             self.assertEqual(reloaded.distrobox_name, "development")
             self.assertTrue(reloaded.use_distrobox_for_build)
             self.assertEqual(reloaded.nix_shell_file, "dev shell/shell.nix")
             self.assertEqual(reloaded.extra.get("future_field"), [1, 2, 3])
+
+    def test_legacy_launcher_json_defaults_recommendation_revisions_to_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = Path(tmp) / "launcher.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "repo_path": "/repo",
+                        "declined_hardware_signature": "abcdef0123456789",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = LauncherConfig.load(cfg_file)
+            self.assertEqual(cfg.declined_hardware_signature, "abcdef0123456789")
+            self.assertEqual(cfg.declined_recommendation_revision, 0)
+            self.assertEqual(cfg.acknowledged_low_vram_notice_revision, 0)
+            self.assertEqual(cfg.last_launcher_version, "")
 
     def test_migrates_from_legacy_victory_launcher_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

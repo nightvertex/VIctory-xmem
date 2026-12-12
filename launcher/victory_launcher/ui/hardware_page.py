@@ -181,7 +181,12 @@ class HardwarePage(Gtk.Box):
 
         has_changes = bool(plan.actionable_changes)
         self._apply_btn.set_sensitive(has_changes)
-        self._apply_btn.set_label("Apply Selected" if has_changes else "Already Matches")
+        if not has_changes:
+            self._apply_btn.set_label("Already Matches")
+        elif plan.is_compact_vram:
+            self._apply_btn.set_label("Apply 8 GB Profile")
+        else:
+            self._apply_btn.set_label("Apply Selected")
         self._decline_btn.set_sensitive(not declined)
         self._decline_btn.set_label("Kept Current" if declined else "Decline / Keep Current")
 

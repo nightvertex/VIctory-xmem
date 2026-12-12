@@ -889,8 +889,17 @@ fn serialise(
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE))
-        .or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    let path = dir.join(LIBRARY_FILE);
+    let next = dir.join(NEXT_FILE);
+    // If a deferred save already exists, supersede it before publishing.
+    // Otherwise an older .next would overwrite a newer .bin on restart.
+    if next.try_exists()? {
+        std::fs::rename(tmp, &next)?;
+        let _ = std::fs::rename(&next, &path);
+        Ok(())
+    } else {
+        std::fs::rename(tmp, path).or_else(|_| std::fs::rename(tmp, next))
+    }
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1205,6 +1214,23 @@ mod tests {
         // The next start reads the new one, wherever the save left it.
         assert_eq!(Blob::of(dir.path()).bytes(), &new[..]);
         assert!(!dir.path().join(NEXT_FILE).exists());
+    }
+
+    /// A later successful save must not leave an older deferred library
+    /// waiting to overwrite it at the next start.
+    #[test]
+    fn a_new_save_supersedes_a_deferred_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&path, b"initial").unwrap();
+        std::fs::write(&next, b"older deferred save").unwrap();
+        std::fs::write(&tmp, b"latest complete save").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(Blob::of(dir.path()).bytes(), b"latest complete save");
+        assert!(!next.exists());
     }
 
     /// The bytes at `at` of the pattern the test below writes.

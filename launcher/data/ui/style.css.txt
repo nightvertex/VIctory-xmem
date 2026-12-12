@@ -119,3 +119,185 @@
   font-family: monospace;
   font-size: 0.9em;
 }
+
+/* --- Benchmarks tab (GNOME Resources & Mission Center aesthetic) --- */
+
+.bench-section-card {
+  padding: 16px 18px;
+}
+
+.bench-eyebrow {
+  font-size: 0.74em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  opacity: 0.65;
+}
+
+.bench-kpi-card {
+  padding: 14px 16px;
+  border-top: 3px solid transparent;
+}
+
+.bench-kpi-blue {
+  border-top-color: #3584e4;
+}
+
+.bench-kpi-cyan {
+  border-top-color: #35c5e5;
+}
+
+.bench-kpi-orange {
+  border-top-color: #ff7800;
+}
+
+.bench-kpi-emerald {
+  border-top-color: #33d17a;
+}
+
+.bench-kpi-value {
+  font-size: 1.95em;
+  font-weight: 800;
+  font-feature-settings: "tnum";
+}
+
+.bench-kpi-unit {
+  font-size: 0.92em;
+  font-weight: 600;
+  opacity: 0.68;
+}
+
+.bench-kpi-sub {
+  font-size: 0.84em;
+  font-feature-settings: "tnum";
+  opacity: 0.72;
+}
+
+.bench-delta-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.78em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.bench-delta-good {
+  background-color: color-mix(in srgb, var(--success-bg-color) 22%, transparent);
+  color: var(--success-color);
+}
+
+.bench-delta-bad {
+  background-color: color-mix(in srgb, var(--error-bg-color) 22%, transparent);
+  color: var(--error-color);
+}
+
+.bench-delta-neutral {
+  background-color: color-mix(in srgb, currentColor 11%, transparent);
+  color: var(--window-fg-color);
+}
+
+.bench-profile-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background-color: color-mix(in srgb, currentColor 4%, transparent);
+  border: 1.5px solid var(--border-color);
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.bench-profile-card:hover {
+  background-color: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.bench-profile-selected {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 13%, transparent);
+  border-color: var(--accent-bg-color);
+}
+
+.bench-profile-selected:hover {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+}
+
+.bench-conf-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.78em;
+  font-weight: 600;
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.bench-conf-chip-accent {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 18%, transparent);
+  color: var(--accent-color);
+}
+
+.bench-live-tile {
+  padding: 11px 13px;
+}
+
+.bench-live-value {
+  font-size: 1.18em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.bench-dot {
+  min-width: 9px;
+  min-height: 9px;
+  border-radius: 999px;
+}
+
+.bench-dot-blue { background-color: #3584e4; }
+.bench-dot-emerald { background-color: #33d17a; }
+.bench-dot-orange { background-color: #ff7800; }
+.bench-dot-purple { background-color: #c061cb; }
+.bench-dot-cyan { background-color: #35c5e5; }
+.bench-dot-red { background-color: #f66151; }
+
+.bench-stat-cell {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background-color: color-mix(in srgb, currentColor 4%, transparent);
+}
+
+.bench-stat-label {
+  font-size: 0.76em;
+  opacity: 0.65;
+}
+
+.bench-stat-val {
+  font-size: 0.96em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.bench-screenshot-frame {
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background-color: var(--view-bg-color);
+}
+
+.bench-screenshot-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 0.78em;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+  background-color: rgba(18, 20, 24, 0.76);
+  color: #ffffff;
+}
+
+.bench-segmented button {
+  min-height: 28px;
+  padding: 2px 11px;
+  font-size: 0.86em;
+  font-weight: 600;
+}
+
+.bench-live-banner {
+  padding: 14px 16px;
+  background-color: color-mix(in srgb, var(--accent-bg-color) 11%, var(--card-bg-color));
+  border: 1px solid color-mix(in srgb, var(--accent-bg-color) 42%, transparent);
+}
+
+.bench-empty-card {
+  padding: 28px 24px;
+}

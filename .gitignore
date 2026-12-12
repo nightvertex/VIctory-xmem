@@ -77,12 +77,9 @@ Thumbs.db
 
 # Fetched, built or written by setup.sh and run.sh
 /deps/
+# local/data is created on demand by run.sh so users can symlink local/data
+# (or any subfolder under it) without dirtying git.
 /local/*
-# local/data is kept, empty: saves go under it (README.md, "Saves"). Nothing
-# else under local/ is.
-!/local/data/
-/local/data/*
-!/local/data/.gitkeep
 /saves-backup
 /run.conf
 /probe/

@@ -7,6 +7,7 @@
 
 pub mod bench;
 pub mod config;
+pub mod fwpool;
 pub mod logging;
 pub mod menu;
 pub mod pad;

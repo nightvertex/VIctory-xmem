@@ -407,10 +407,9 @@ fn put(back: &Back) {
             let src_base = unsafe { data.cast::<u8>().add(src_off) };
             let dst_base = (at + dst_off) as *mut u8;
             if rows > 0 {
-                if src_pitch == dst_pitch
-                    && let Some(total) = rows.checked_mul(dst_pitch)
-                    && dst_off + total <= size
-                    && (src_off + total) as u64 <= back.size
+                if src_pitch == row_bytes
+                    && dst_pitch == row_bytes
+                    && let Some(total) = rows.checked_mul(row_bytes)
                 {
                     crate::host::copy_mapped(dst_base, src_base, total, true);
                 } else {
@@ -421,6 +420,11 @@ fn put(back: &Back) {
                         crate::host::copy_mapped(dst_row, src_row, row_bytes, true);
                     }
                 }
+                // A snapshot from an earlier tiled write precedes this payload.
+                let key = back.key();
+                KEPT.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|(older, _)| *older != key);
             }
             // SAFETY: mapped above; CPU read-only range.
             unsafe { back.buffer.Unmap(0, Some(&empty_write)) };
@@ -519,6 +523,81 @@ fn put(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linear_readback_preserves_title_row_and_allocation_padding() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        const HEIGHT: u32 = 4;
+        const PITCH: usize = 256;
+        const OFFSET: u64 = 512;
+        const START: usize = 37;
+        const BYTES: usize = PITCH * HEIGHT as usize;
+        const END: usize = START + BYTES + 29;
+        const PAD: u8 = 0xa5;
+
+        let host = crate::host::host().expect("a D3D12 device");
+        let pattern: Vec<_> = (0..BYTES).map(|i| (i * 13 + i / PITCH) as u8).collect();
+        let (upload, mapped) = host.upload_buffer(BYTES as u64).expect("an upload buffer");
+        // SAFETY: the upload buffer holds BYTES writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), mapped, BYTES) };
+        let size = OFFSET + BYTES as u64;
+        let buffer = host.read_back_buffer(size).expect("a readback buffer");
+        let list = host.new_list().expect("an open command list");
+        // SAFETY: both buffers cover these ranges and support the copy states.
+        unsafe { list.list.CopyBufferRegion(&buffer, OFFSET, &upload, 0, BYTES as u64) };
+        list.close();
+        host.execute(&[&list]);
+
+        for width in [64u32, 56] {
+            let mut target = vec![PAD; END];
+            let base = target.as_mut_ptr() as usize;
+            let row_bytes = width as usize * 4;
+            let mut layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height: HEIGHT,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .expect("a linear layout");
+            layout.mips[0].pitch = (PITCH / 4) as u32;
+            let back = Back {
+                buffer: buffer.clone(),
+                size,
+                footprints: vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: OFFSET,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: width,
+                        Height: HEIGHT,
+                        Depth: 1,
+                        RowPitch: PITCH as u32,
+                    },
+                }],
+                rows: vec![HEIGHT],
+                mips: 1,
+                layout,
+                ticket: track(95, base + START, base + END),
+            };
+            put(&back);
+            assert!(target[..START].iter().all(|&b| b == PAD));
+            for (dst, src) in target[START..START + BYTES]
+                .chunks_exact(PITCH)
+                .zip(pattern.chunks_exact(PITCH))
+            {
+                assert_eq!(&dst[..row_bytes], &src[..row_bytes]);
+                assert!(dst[row_bytes..].iter().all(|&b| b == PAD));
+            }
+            assert!(target[START + BYTES..].iter().all(|&b| b == PAD));
+            released(95);
+        }
+    }
 
     #[test]
     fn the_phone_photo_target_is_copied_back() {

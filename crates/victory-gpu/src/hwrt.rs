@@ -11364,15 +11364,31 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
 }
 
-/// Emits a buffer-scoped Enhanced Barrier via `waits::record_buffer_or_global`
-/// (avoiding graphics pipeline drains and global `l2_wb_pending` on RADV),
-/// falling back to a legacy UAV barrier when Enhanced Barriers are unavailable.
+/// Keep the RADV buffer-sentinel optimization under Wine. Native D3D12
+/// requires a real RTAS buffer for buffer barriers with RTAS access flags;
+/// the ordinary UAV sentinel does not meet that requirement.
 unsafe fn rtas_buf_barrier(list: &ID3D12GraphicsCommandList4, barrier: &D3D12_GLOBAL_BARRIER) {
     if crate::waits::precise()
         && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
     {
+        static WINE: OnceLock<bool> = OnceLock::new();
+        let wine = *WINE.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: look up an export in the already-loaded ntdll.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null()
+                    && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        });
         // SAFETY: open command list with Enhanced Barriers supported.
-        unsafe { crate::waits::record_buffer_or_global(&list7, barrier) };
+        unsafe {
+            if wine {
+                crate::waits::record_buffer_or_global(&list7, barrier);
+            } else {
+                crate::waits::record(&list7, barrier);
+            }
+        }
     } else {
         // SAFETY: open command list; legacy UAV barrier fallback.
         unsafe { list.ResourceBarrier(&[uav_barrier()]) };
@@ -16528,6 +16544,7 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         let cases: &[([f32; 3], [f32; 3], u32, usize, usize, usize)] = &[
             ([1.5, -32.25, 12.75], [0.001, 0.0005, -0.002], 0, 193, 8, 0),
             ([-4.0, 8.5, 0.25], [0.00025, -0.00125, 0.003], 1, 131, 12, 4),
+            ([1.5, -32.25, 12.75], [0.0009765625, 0.00048828125, -0.001953125], 0, 193, 8, 0),
             ([0.0, 1e12, -1e12], [1.0, 1.0, 1.0], 2, 65, 16, 8),
             ([f32::NAN, 0.0, 1.0], [1.0, 1.0, 1.0], 2, 16, 8, 12),
             ([0.0, f32::NAN, 1.0], [1.0, 1.0, 1.0], 2, 16, 8, 0),
@@ -16542,6 +16559,26 @@ void skin(uint3 tid : SV_DispatchThreadID) {
             let mut cpu_stage = Vec::new();
             let (_first, cpu_classes) =
                 quant24_cpu::auto(&vb, count, stride, bias, scale, swizzle, &mut cpu_stage);
+
+            // HLSL mad permits either fused or separately rounded multiply/add.
+            // Check both exact models, not a floating-point tolerance.
+            let mut split_stage = Vec::with_capacity(cpu_stage.len());
+            let mut split_classes = [0u64; 5];
+            for v in vb.chunks_exact(stride) {
+                let w0 = u32::from_le_bytes(v[..4].try_into().unwrap());
+                let w1 = u32::from_le_bytes(v[4..8].try_into().unwrap());
+                let q = [w0 >> 8, ((w1 & 0xffff) << 8) | (w0 & 0xff), w1 >> 16];
+                let p: [f32; 3] = std::array::from_fn(|i| (scale[i] * q[i] as f32) + bias[i]);
+                let p = match swizzle {
+                    0 => [p[2], p[1], p[0]],
+                    1 => [p[1], p[2], p[0]],
+                    _ => p,
+                };
+                split_classes[position_class(p) as usize] += 1;
+                for component in given_position(p) {
+                    split_stage.extend_from_slice(&component.to_le_bytes());
+                }
+            }
 
             let src_len = src_bias + 32 + vb.len();
             let mut src_bytes = vec![0u8; src_len];
@@ -16638,10 +16675,11 @@ void skin(uint3 tid : SV_DispatchThreadID) {
                 let mut dp = std::ptr::null_mut();
                 rb_dst.Map(0, None, Some(&mut dp)).unwrap();
                 let gpu_bytes = std::slice::from_raw_parts(dp.cast::<u8>(), cpu_stage.len());
-                assert_eq!(
-                    gpu_bytes,
-                    cpu_stage.as_slice(),
-                    "quant24 GPU mismatch (swizzle={swizzle}, stride={stride}, bias={src_bias})"
+                let fused_match = gpu_bytes == cpu_stage.as_slice();
+                let split_match = gpu_bytes == split_stage.as_slice();
+                assert!(
+                    fused_match || split_match,
+                    "quant24 GPU matches neither exact mad model (swizzle={swizzle}, stride={stride}, bias={src_bias})"
                 );
                 rb_dst.Unmap(0, None);
 
@@ -16649,13 +16687,14 @@ void skin(uint3 tid : SV_DispatchThreadID) {
                 rb_counts.Map(0, None, Some(&mut cp)).unwrap();
                 let gpu_counts = std::slice::from_raw_parts(cp.cast::<u32>(), 5);
                 assert_eq!(gpu_counts[0], 0);
-                for cls in 1..=4 {
-                    assert_eq!(
-                        u64::from(gpu_counts[cls]),
-                        cpu_classes[cls],
-                        "quant24 class {cls} count mismatch (swizzle={swizzle}, stride={stride})"
-                    );
-                }
+                let counts_match = |classes: &[u64; 5]| {
+                    (1..=4).all(|cls| u64::from(gpu_counts[cls]) == classes[cls])
+                };
+                assert!(
+                    (fused_match && counts_match(&cpu_classes))
+                        || (split_match && counts_match(&split_classes)),
+                    "quant24 class count mismatch (swizzle={swizzle}, stride={stride})"
+                );
                 rb_counts.Unmap(0, None);
             }
         }

@@ -124,6 +124,7 @@ def _create_application():
             self.set_accels_for_action("win.refresh", ["<Control>r"])
             self.set_accels_for_action("win.check-updates", ["<Control>u"])
             self.set_accels_for_action("win.toggle-play", ["<Control>p"])
+            self.set_accels_for_action("win.open-benchmarks", ["<Control>b"])
             self.set_accels_for_action("win.save-settings", ["<Control>s"])
             self.set_accels_for_action("win.search-settings", ["<Control>f"])
 

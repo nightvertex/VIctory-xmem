@@ -337,11 +337,17 @@ pub(super) fn take(
     host: &Host,
     dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Own> {
+    take_with(host, dirty, pass(host).is_some())
+}
+
+pub(super) fn take_with(
+    host: &Host,
+    dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    scatter: bool,
+) -> Option<Own> {
     let began = crate::clock::Instant::now();
-    pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    // Without a scatter PSO, still capture immutable bytes as raw copies.
+    let short = |&(a, b): &(usize, usize)| scatter && short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
@@ -446,8 +452,8 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
-                && self.copies.iter().any(|c| c.pairs.1 > 0)
+            if self.copies.iter().any(|c| c.pairs.1 > 0)
+                && let Some(pass) = pass(host)
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);

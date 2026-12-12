@@ -155,7 +155,52 @@ fn with_patch(word: u128, at: usize, patch: &[u8]) -> Option<u128> {
 
 /// One thread at a time changes code: a second one would take the first one's loosened
 /// protection for the page's own.
-static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// The same lock protects code snapshots and the exact replacements we published.
+// Title code stays mapped for the lifetime of the loader.
+static PATCHING: std::sync::Mutex<Vec<(usize, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+// An odd epoch covers every code write and publication of its replacement.
+static PATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Read code without serializing ordinary exceptions with the patch mutex.
+/// The x86-64 loads in asm may see a torn instruction, but it is never
+/// decoded unless the two ordered epoch reads agree. No Rust shared
+/// reference to the concurrently patched executable bytes is formed.
+/// Short reads and overlapping writers use the original locked snapshot.
+///
+/// SAFETY: n <= 16 readable bytes at rip, with the loader's mapped-code lifetime.
+#[inline]
+unsafe fn code_snapshot(rip: usize, n: usize) -> [u8; 16] {
+    use std::sync::atomic::Ordering::Acquire;
+    if n == 16 {
+        let before = PATCH_EPOCH.load(Acquire);
+        if before & 1 == 0 {
+            let bits: std::arch::x86_64::__m128i;
+            // SAFETY: an unaligned 16-byte read is within the checked range.
+            // The asm is a memory clobber and x86 preserves load/load order.
+            unsafe {
+                std::arch::asm!(
+                    "movdqu {bits}, xmmword ptr [{rip}]",
+                    bits = lateout(xmm_reg) bits,
+                    rip = in(reg) rip,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if PATCH_EPOCH.load(Acquire) == before {
+                return unsafe { std::mem::transmute(bits) };
+            }
+        }
+    }
+    let _sites = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut snapshot = [0; 16];
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, snapshot.as_mut_ptr(), n) };
+    snapshot
+}
+
+
+fn replaced(sites: &[(usize, Vec<u8>)], at: usize, code: &[u8]) -> bool {
+    sites.iter().any(|(site, bytes)| *site == at && code.starts_with(bytes))
+}
 
 /// Replaces the bytes at `at`, which are `was`, by `patch`, in one store that other threads
 /// see whole: whether they are replaced now (not where they cross 16 aligned bytes, or the page
@@ -171,7 +216,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
     if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
-    let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sites = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
     let here = (at & 15)..(at & 15) + N;
     let mut old = 0u32;
@@ -181,6 +226,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
             return false;
         }
+        PATCH_EPOCH.fetch_add(1, SeqCst);
         // What is there (zeros are replaced by zeros).
         let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
         let done = loop {
@@ -197,12 +243,15 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
             if there == now {
+                sites.retain(|(site, _)| *site != at);
+                sites.push((at, patch.to_vec()));
                 break true;
             }
             now = there;
         };
         VirtualProtect(word.cast(), 16, old, &mut old);
         FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
+        PATCH_EPOCH.fetch_add(1, SeqCst);
         done
     }
 }
@@ -393,57 +442,61 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             n
         }
     };
-    // SAFETY: `n` bytes at `rip` are readable.
-    let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
+    // SAFETY: the title's code stays mapped and n bytes at rip are readable.
+    let snapshot = unsafe { code_snapshot(rip, n) };
+    let code = &snapshot[..n];
+    // Skip the decoder for bytes which cannot begin a console instruction
+    // or a published replacement. A plain UD2 never changes the context,
+    // logs a warning, or increments the emulation/diagnostics counters.
+    match code.first().copied() {
+        Some(0x0f) if code.get(1) == Some(&0x0b) => return 0,
+        Some(0x0f | 0x66 | 0xf2 | 0xf3 | 0x2e | 0x3e | 0x26 | 0x36
+            | 0x64 | 0x65 | 0x67 | 0x40..=0x4f | 0xe9 | 0xeb) => {}
+        _ => return 0,
+    }
     let Some((what, len)) = decode::decode(code) else {
+        // Every published replacement decodes as a non-console instruction.
+        // Consult the registry only for its possible opcode prefixes.
+        if matches!(code.first(), Some(0xeb | 0xe9))
+            || code.starts_with(&[0x0f, 0x1f, 0x00])
+            || code.starts_with(&[0xf3, 0x90, 0x90])
+        {
+            let sites = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
+            if replaced(&sites, rip, code) {
+                return CONTINUE_EXECUTION;
+            }
+        }
         return 0;
     };
-    static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> =
-        std::sync::Mutex::new(Vec::new());
-    if let Ok(mut seen) = SEEN.lock()
-        && !seen.contains(&std::mem::discriminant(&what))
-    {
-        seen.push(std::mem::discriminant(&what));
-        if what != ConsoleOnly::Ud2 {
-            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
-        }
+    // Each instruction family logs at most once. Already-seen instructions
+    // need only a relaxed load; the first observer claims the bit atomically.
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << match what {
+        ConsoleOnly::Ud2 => return 0,
+        ConsoleOnly::Clwb => 0,
+        ConsoleOnly::Clzero => 1,
+        ConsoleOnly::ClzeroLoop { .. } => 2,
+        ConsoleOnly::Rdpru => 3,
+        ConsoleOnly::Rdpid(_) => 4,
+        ConsoleOnly::Monitorx => 5,
+        ConsoleOnly::Mwaitx => 6,
+        ConsoleOnly::Extrq { .. } => 7,
+        ConsoleOnly::Insertq { .. } => 8,
+    };
+    if SEEN.load(Relaxed) & bit == 0 && SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+        tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
     }
     #[cfg(feature = "diagnostics")]
-    if what != ConsoleOnly::Ud2 {
-        sites::count(rip, what);
-    }
+    sites::count(rip, what);
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
-            // Nothing to write back on PC: atomically patch to a short jump (`EB rel8`)
-            // when inside one 8-byte word, else NOP under the patch lock, and flush icache.
-            use std::sync::atomic::AtomicU64;
-            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-            use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
-            let word = rip & !7;
-            let shift = 8 * (rip - word);
-            let mut old = 0u32;
-            // SAFETY: the instruction's own bytes, made writable for the patch, restored, and flushed.
-            unsafe {
-                if shift <= 48
-                    && let Some(Ok(disp)) = len.checked_sub(2).map(i8::try_from)
-                    && VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0
-                {
-                    let jump = (0xeb | u64::from(disp as u8) << 8) << shift;
-                    let mask = 0xffffu64 << shift;
-                    let cell = AtomicU64::from_ptr(word as *mut u64);
-                    let _ = cell.fetch_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
-                    VirtualProtect(word as *const _, 8, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), rip as *const _, 2);
-                } else if VirtualProtect(rip as *const _, len, PAGE_EXECUTE_READWRITE, &mut old)
-                    != 0
-                {
-                    std::slice::from_raw_parts_mut(rip as *mut u8, len).fill(0x90);
-                    VirtualProtect(rip as *const _, len, old, &mut old);
-                    FlushInstructionCache(GetCurrentProcess(), rip as *const _, len);
-                }
+            // The instruction is a no-op on the host. A two-byte jump is
+            // sufficient, even for a prefixed instruction. Never publish a torn
+            // NOP sequence when the replacement crosses an atomic word.
+            if let Some(Ok(disp)) = len.checked_sub(2).map(i8::try_from) {
+                // SAFETY: this is a snapshot of the title instruction that faulted.
+                let _ = unsafe { patch(rip, [code[0], code[1]], [0xeb, disp as u8]) };
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
@@ -671,6 +724,12 @@ mod tests {
                 // They run now.
                 let run: extern "system" fn() = std::mem::transmute(page.add(6));
                 run();
+                // A delayed exception must resume the replacement, not escape the handler.
+                for rip in [at + 6, at + 9] {
+                    context.Rip = rip as u64;
+                    assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                    assert_eq!(context.Rip, rip as u64);
+                }
                 // A second thread that faulted at the same place meanwhile.
                 assert!(patch(at + 6, [0x0f, 0x01, 0xfa], [0x0f, 0x1f, 0x00]));
                 assert!(
@@ -685,8 +744,20 @@ mod tests {
             let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             VirtualQuery(page.cast(), &mut m, size_of_val(&m));
             assert_eq!(m.Protect, PAGE_EXECUTE_READ);
+            PATCHING.lock().unwrap().retain(|(site, _)| *site < at || *site >= at + 4096);
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn only_a_published_replacement_is_retryable() {
+        let sites = vec![(16, vec![0x0f, 0x1f, 0x00]), (32, vec![0xeb, 0x02])];
+        assert!(replaced(&sites, 16, &[0x0f, 0x1f, 0x00, 0xc3]));
+        assert!(replaced(&sites, 32, &[0xeb, 0x02]));
+        assert!(!replaced(&sites, 17, &[0x0f, 0x1f, 0x00]));
+        assert!(!replaced(&sites, 16, &[0x0f, 0x0b]));
+        assert!(!replaced(&sites, 32, &[0xeb]));
+        assert!(!replaced(&sites, 32, &[0xeb, 0x03]));
     }
 
     /// `clzero` loops run as plain stores: the lines they name are zero and no other byte,
@@ -743,6 +814,12 @@ mod tests {
                 );
                 {
                     assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
+                    context.Rip = page as u64 + 16;
+                    context.Rax = first as u64;
+                    block.fill(0xaa);
+                    assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                    assert_eq!((context.Rip, context.Rax), (page as u64 + 16, first as u64));
+                    assert!(block.iter().all(|&b| b == 0xaa));
                     block.fill(0xaa);
                     let run: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
                     // From inside a line to inside the third: whole lines, one past the end.
@@ -760,6 +837,7 @@ mod tests {
                     assert_eq!(run(first, first), first + 64);
                     assert!(block[at..at + 64].iter().all(|&b| b == 0) && block[at + 64] == 0xaa);
                 }
+                PATCHING.lock().unwrap().retain(|(site, _)| *site < page || *site >= page + 4096);
                 VirtualFree(page as *mut _, 0, MEM_RELEASE);
             }
         }

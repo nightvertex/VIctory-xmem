@@ -743,7 +743,7 @@ pub fn run(
         // 0xffff in is_free_node (+0xad52e2).
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
-        hooks::install(&hash, image.base());
+        hooks::install(&hash, image.base(), size);
         // Direct 1:1 mouse camera, native world-map mouse, and vehicle seat /
         // camera auto-center hooks (build 1.0.2.1 only; every site verified).
         // SAFETY: mapped title image at `image.base()`; no title thread runs yet.
@@ -814,6 +814,23 @@ pub fn run(
     Ok(())
 }
 
+/// Decides whether [`hang_watch`] should emit a stack dump.
+///
+/// During startup (`frame == 0`), uses a longer grace threshold (`after.max(20)`)
+/// and emits at most one dump so normal boots stay quiet while a 30 s startup
+/// black-screen stall still captures every thread's stack before the title's
+/// watchdog aborts at `+0x2215c35`. Once frames are running (`frame > 0`),
+/// dumps at `after` and `2 * after` seconds without a new frame.
+fn hang_watch_should_dump(frame: u64, stood: u64, dumps: u32, after: u64) -> bool {
+    if after == 0 {
+        return false;
+    }
+    if frame == 0 {
+        return dumps == 0 && stood >= after.max(20);
+    }
+    (dumps == 0 && stood >= after) || (dumps == 1 && stood >= after.saturating_mul(2))
+}
+
 #[cfg(windows)]
 fn hang_watch() {
     let after = std::env::var("VICTORY_HANG_WATCH_S")
@@ -832,13 +849,18 @@ fn hang_watch() {
                 (last, since, dumps) = (frame, std::time::Instant::now(), 0);
                 continue;
             }
-            if frame == 0 {
-                continue;
-            }
             let stood = since.elapsed().as_secs();
-            if (dumps == 0 && stood >= after) || (dumps == 1 && stood >= 2 * after) {
+            if hang_watch_should_dump(frame, stood, dumps, after) {
                 dumps += 1;
-                eprintln!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}); every thread's stack:");
+                if frame == 0 {
+                    eprintln!(
+                        "VIctory: hang watch: no first frame begun after {stood} s (startup stall); every thread's stack:"
+                    );
+                } else {
+                    eprintln!(
+                        "VIctory: hang watch: no frame begun for {stood} s (frame {frame}); every thread's stack:"
+                    );
+                }
                 victory_loader::dump_stacks();
             }
         }
@@ -1238,7 +1260,31 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::{configured_render_size, ignore_ffx_scale, series_s_output, Console};
+    use super::{
+        configured_render_size, hang_watch_should_dump, ignore_ffx_scale, series_s_output, Console,
+    };
+
+    #[test]
+    fn hang_watch_catches_startup_stalls_before_watchdog_without_normal_boot_noise() {
+        // Default 10 s hang watch waits 20 s at frame 0 (quiet during normal boots,
+        // dumps once before the 30 s title watchdog kills at +0x2215c35).
+        assert!(!hang_watch_should_dump(0, 10, 0, 10));
+        assert!(!hang_watch_should_dump(0, 19, 0, 10));
+        assert!(hang_watch_should_dump(0, 20, 0, 10));
+        assert!(!hang_watch_should_dump(0, 25, 1, 10));
+        // Higher configured threshold is respected at startup too.
+        assert!(!hang_watch_should_dump(0, 20, 0, 25));
+        assert!(hang_watch_should_dump(0, 25, 0, 25));
+        // Disabled hang watch stays quiet everywhere.
+        assert!(!hang_watch_should_dump(0, 30, 0, 0));
+        assert!(!hang_watch_should_dump(42, 30, 0, 0));
+        // Once frames are advancing, dumps at `after` and `2 * after`.
+        assert!(!hang_watch_should_dump(1, 9, 0, 10));
+        assert!(hang_watch_should_dump(1, 10, 0, 10));
+        assert!(!hang_watch_should_dump(1, 19, 1, 10));
+        assert!(hang_watch_should_dump(1, 20, 1, 10));
+        assert!(!hang_watch_should_dump(1, 30, 2, 10));
+    }
 
     #[test]
     fn configured_render_size_matches_active_upscaler_and_rounds_even() {

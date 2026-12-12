@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from pathlib import Path
 
 import gi
@@ -14,6 +15,20 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from victory_launcher import config, host
+from victory_launcher.core.benchmark import (
+    BenchmarkConfig,
+    BenchmarkRun,
+    FrameSample,
+    GpuSample,
+    build_benchmark_command,
+    discover_benchmark_runs,
+    find_primary_drm_device,
+    parse_bench_dir_line,
+    parse_bench_phase,
+    parse_stats_frame_line,
+    read_live_gpu_sample,
+    save_launcher_telemetry,
+)
 from victory_launcher.core.cache_status import CacheReport, format_bytes, inspect_cache, prune_old_pipeline_caches
 from victory_launcher.core.commands import (
     HostCommand,
@@ -61,7 +76,13 @@ from victory_launcher.core.readiness import (
     snapshot_mode_stamps,
     snapshot_stamps_before_checkout,
 )
-from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
+from victory_launcher.core.recommendations import (
+    RECOMMENDATION_REVISION,
+    HardwarePromptDecision,
+    RecommendationPlan,
+    evaluate_hardware_prompt,
+    generate_recommendations,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import (
     UpdateState,
@@ -81,6 +102,7 @@ from victory_launcher.core.version_control import (
     set_upstream_command,
 )
 from victory_launcher.ui import dialogs
+from victory_launcher.ui.benchmark_page import BenchmarkPage
 from victory_launcher.ui.cache_page import CachePage
 from victory_launcher.ui.dashboard_page import DashboardPage
 from victory_launcher.ui.gamescope_page import GamescopePage
@@ -103,6 +125,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     split_view: Adw.NavigationSplitView = Gtk.Template.Child()
     sidebar: Adw.Sidebar = Gtk.Template.Child()
     dashboard_item: Adw.SidebarItem = Gtk.Template.Child()
+    benchmark_item: Adw.SidebarItem = Gtk.Template.Child()
     settings_item: Adw.SidebarItem = Gtk.Template.Child()
     gamescope_item: Adw.SidebarItem = Gtk.Template.Child()
     prepare_item: Adw.SidebarItem = Gtk.Template.Child()
@@ -117,6 +140,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     launcher_update_banner: Adw.Banner = Gtk.Template.Child()
 
     dashboard_slot: Gtk.Box = Gtk.Template.Child()
+    benchmark_slot: Gtk.Box = Gtk.Template.Child()
     settings_slot: Gtk.Box = Gtk.Template.Child()
     gamescope_slot: Gtk.Box = Gtk.Template.Child()
     prepare_slot: Gtk.Box = Gtk.Template.Child()
@@ -127,6 +151,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         super().__init__(application=application)
         self._state = state
         self._cfg = LauncherConfig.load()
+        self._previous_launcher_version: str = self._cfg.last_launcher_version
+        self._had_existing_config: bool = bool(
+            self._cfg.repo_path
+            or self._cfg.declined_hardware_signature
+            or self._cfg.last_launcher_version
+        )
         self._repo: Path | None = None
         self._doc: RunConfDocument | None = None
         self._cache_report: CacheReport | None = None
@@ -134,6 +164,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._expected_source_id: str = ""
         self._hw_profile: HardwareProfile | None = None
         self._hw_plan: RecommendationPlan | None = None
+        self._hw_prompt: HardwarePromptDecision | None = None
+        self._low_vram_dialog_shown: bool = False
         self._update_status: UpdateStatus | None = None
         self._update_check_in_flight: bool = False
         self._update_check_notify: bool = False
@@ -156,12 +188,26 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._external_scopes: list[str] = []
         self._timers: list[int] = []
 
+        # Live benchmark & GPU telemetry state
+        self._benchmark_active: bool = False
+        self._bench_drm_device: Path | None = None
+        self._bench_drm_probed: bool = False
+        self._bench_gpu_poll_busy: bool = False
+        self._bench_start_mono: float = 0.0
+        self._bench_route_origin_epoch: float | None = None
+        self._bench_skip_s: float = 30.0
+        self._bench_run_dir: Path | None = None
+        self._bench_live_frames: list[FrameSample] = []
+        self._bench_live_gpus: list[GpuSample] = []
+        self._pending_bench_select_id: str = ""
+
         if self._state is not None:
             for key, prop in (("width", "default-width"), ("height", "default-height"), ("is-maximized", "maximized")):
                 self._state.bind(key, self, prop, Gio.SettingsBindFlags.DEFAULT)
 
         self._items = {
             "dashboard": self.dashboard_item,
+            "benchmark": self.benchmark_item,
             "settings": self.settings_item,
             "gamescope": self.gamescope_item,
             "prepare": self.prepare_item,
@@ -170,6 +216,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         }
         self._section_titles = {
             "dashboard": "Play & Status",
+            "benchmark": "Benchmarks",
             "settings": "Game Settings",
             "gamescope": "Gamescope",
             "prepare": "Prepare & Build",
@@ -198,6 +245,16 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_create_report=self.create_diagnostic_report,
             on_get_code=self.prompt_clone_repo,
         )
+        self._benchmark = BenchmarkPage(
+            on_start_benchmark=self.start_benchmark,
+            on_stop_benchmark=self.stop_active,
+            on_open_settings=lambda: self.select_section("settings"),
+            on_open_path=self._open_host_path,
+            on_refresh_runs=lambda: self._refresh_benchmark_runs_async(notify=True),
+            on_config_changed=self._on_benchmark_config_changed,
+            on_toast=self.toast,
+        )
+        self._benchmark.load_config(BenchmarkConfig.from_mapping(self._cfg.benchmark))
         self._settings = SettingsPage(
             on_save=self._save_run_conf_edits,
             on_reload=self._reload_run_conf_from_disk,
@@ -227,6 +284,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
         self.dashboard_slot.append(self._dashboard)
+        self.benchmark_slot.append(self._benchmark)
         self.settings_slot.append(self._settings)
         self.gamescope_slot.append(self._gamescope)
         self.prepare_slot.append(self._prepare)
@@ -254,9 +312,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.detect_gamescope_async()
         self.trigger_update_check(silent_if_ok=True)
 
-        # Live scope poller only (no periodic background update polling during gameplay).
+        # Live scope poller + 1 Hz GPU telemetry ticker (only active on Benchmarks tab or while benchmarking).
         self._timers.append(
             GLib.timeout_add_seconds(SCOPE_POLL_INTERVAL_SECS, self._on_scope_poll_tick)
+        )
+        self._timers.append(
+            GLib.timeout_add_seconds(1, self._on_bench_telemetry_tick)
         )
 
     def _on_close_request(self, _win: Gtk.Window) -> bool:
@@ -273,6 +334,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             ("check-updates", lambda: self.trigger_update_check(silent_if_ok=False)),
             ("reload-conf", self._reload_run_conf_from_disk),
             ("toggle-play", self._toggle_play_action),
+            ("open-benchmarks", lambda: self.select_section("benchmark")),
             ("save-settings", self._save_settings_shortcut),
             ("search-settings", self._search_settings_shortcut),
             ("diagnostic-report", self.create_diagnostic_report),
@@ -328,6 +390,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.content_page.set_title(self._section_titles.get(section, "Xmemlauncher"))
         if self._state is not None:
             self._state.set_string("last-section", section)
+        if section == "benchmark":
+            self._trigger_live_gpu_poll()
 
     # --- Host Access Probe ---
 
@@ -426,6 +490,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._dashboard.update_branch_catalog(None)
             self._prepare.update_readiness(None)
             self._cache.update_status(None, None)
+            self._benchmark.set_runs([])
+            self._sync_benchmark_context()
             return
 
         repo = self._repo
@@ -504,6 +570,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._gamescope.set_game_output(output or "")
         self._check_launcher_version(repo)
         self._cache.update_status(readiness.binary, cache)
+        self._sync_benchmark_context()
+        self._refresh_benchmark_runs_async()
         self._sync_running_ui()
         if self._hw_profile is not None:
             self._rebuild_hardware_plan()
@@ -537,6 +605,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast(f"Could not write run.conf: {exc}")
             return
         self._settings.load_document(self._doc)
+        self._sync_benchmark_context()
         if wrote:
             hdr_val, _ = self._doc.effective_value("VICTORY_HDR")
             wl_val, _ = self._doc.effective_value("VICTORY_WAYLAND")
@@ -611,6 +680,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
         self._prepare.set_running(any_running, label)
         self._cache.set_game_running(any_running)
+        self._benchmark.set_running_state(
+            any_running=any_running,
+            benchmark_running=self._benchmark_active and task_running,
+        )
 
         for cls in ("pill-running", "pill-neutral"):
             self.running_badge.remove_css_class(cls)
@@ -675,6 +748,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._task_install_first.append(line)
         self._dashboard.append_log(line)
         self._prepare.append_log(line)
+        if self._benchmark_active:
+            self._handle_benchmark_output_line(line)
         return GLib.SOURCE_REMOVE
 
     def _on_task_exited(self, label: str, code: int, on_finished: object) -> bool:
@@ -762,6 +837,215 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             output, _ = self._doc.effective_value("VICTORY_OUTPUT")
         return build_gamescope_argv(self._gamescope.options, game_output=output or "")
 
+    # --- Benchmarks & Live GPU Telemetry ---
+
+    def _sync_benchmark_context(self) -> None:
+        can_play = bool(self._readiness is not None and self._readiness.can_play)
+        gs_enabled = bool(self._gamescope.options.enabled)
+        gs_wrapper = tuple(self._gamescope_argv()) if gs_enabled else ()
+        self._benchmark.update_context(
+            self._repo,
+            self._doc,
+            can_play=can_play,
+            gamescope_enabled=gs_enabled,
+            gamescope_wrapper=gs_wrapper,
+        )
+
+    def _on_benchmark_config_changed(self, cfg: BenchmarkConfig) -> None:
+        self._cfg.benchmark = cfg.to_mapping()
+        self._cfg.save()
+
+    def _open_host_path(self, path: Path) -> None:
+        ok, detail = host.open_path(path)
+        if not ok:
+            self.toast(detail)
+
+    def _refresh_benchmark_runs_async(
+        self,
+        *,
+        select_run_id: str = "",
+        notify: bool = False,
+    ) -> None:
+        repo = self._repo
+        if repo is None:
+            self._benchmark.set_runs([])
+            return
+
+        def _worker() -> None:
+            runs = discover_benchmark_runs(repo)
+            GLib.idle_add(self._apply_benchmark_runs, repo, runs, select_run_id, notify)
+
+        threading.Thread(target=_worker, name="scan-benchmarks", daemon=True).start()
+
+    def _apply_benchmark_runs(
+        self,
+        repo: Path,
+        runs: list[BenchmarkRun],
+        select_run_id: str,
+        notify: bool,
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+        chosen = select_run_id or self._pending_bench_select_id
+        if chosen and any(r.run_id == chosen for r in runs):
+            self._pending_bench_select_id = ""
+        self._benchmark.set_runs(runs, select_run_id=chosen)
+        if notify:
+            self.toast(f"Loaded {len(runs)} benchmark run(s).")
+        return GLib.SOURCE_REMOVE
+
+    def _on_bench_telemetry_tick(self) -> bool:
+        visible = self.content_stack.get_visible_child_name() == "benchmark"
+        if visible or self._benchmark_active:
+            self._trigger_live_gpu_poll()
+        return GLib.SOURCE_CONTINUE
+
+    def _trigger_live_gpu_poll(self) -> None:
+        if self._bench_gpu_poll_busy:
+            return
+        self._bench_gpu_poll_busy = True
+        active = self._benchmark_active
+        start_mono = self._bench_start_mono
+
+        def _worker() -> None:
+            if not self._bench_drm_probed:
+                self._bench_drm_device = find_primary_drm_device()
+                self._bench_drm_probed = True
+            elapsed = max(0.0, time.monotonic() - start_mono) if active else 0.0
+            sample = read_live_gpu_sample(self._bench_drm_device, elapsed_s=elapsed)
+            GLib.idle_add(self._apply_live_gpu_sample, sample)
+
+        threading.Thread(target=_worker, name="gpu-telemetry", daemon=True).start()
+
+    def _apply_live_gpu_sample(self, sample: GpuSample | None) -> bool:
+        self._bench_gpu_poll_busy = False
+        if sample is not None:
+            self._benchmark.push_live_gpu_sample(sample)
+            if self._benchmark_active:
+                self._bench_live_gpus.append(sample)
+                elapsed = max(0.0, time.monotonic() - self._bench_start_mono)
+                self._benchmark.update_live_progress(elapsed_s=elapsed)
+        return GLib.SOURCE_REMOVE
+
+    def start_benchmark(self, cfg: BenchmarkConfig) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        if self._is_anything_running():
+            self.toast("A game or build task is already running.")
+            return
+
+        wrapper: list[str] = []
+        if cfg.use_gamescope:
+            if not self._gamescope.options.enabled:
+                self.toast("Enable Gamescope on the Gamescope page before wrapping benchmarks.")
+                return
+            if self._gamescope_installed is False and not self._cfg.nix_shell_file:
+                self.toast("Gamescope is not installed. Disable the Gamescope benchmark option.")
+                return
+            wrapper = self._gamescope_argv()
+
+        self._cfg.benchmark = cfg.to_mapping()
+        self._cfg.save()
+
+        cmd = build_benchmark_command(self._repo, cfg, wrapper=wrapper)
+        cmd = wrap_nix_shell(cmd, self._cfg.nix_shell_file)
+        rt_tag = "RT" if cfg.ray_tracing else "No-RT"
+        label = f"Benchmark · {cfg.profile.label} ({rt_tag}, {cfg.minutes} min)"
+
+        self._benchmark_active = True
+        self._bench_start_mono = time.monotonic()
+        self._bench_route_origin_epoch = None
+        self._bench_skip_s = 30.0 if cfg.route == "downtown" else 0.0
+        self._bench_run_dir = None
+        self._bench_live_frames = []
+        self._bench_live_gpus = []
+        self._benchmark.begin_live_benchmark(cfg)
+        self._start_streaming_task(label, cmd, on_finished=self._on_benchmark_finished)
+
+    def _handle_benchmark_output_line(self, line: str) -> None:
+        if self._bench_run_dir is None:
+            found_dir = parse_bench_dir_line(line)
+            if found_dir is not None:
+                if not found_dir.is_absolute() and self._repo is not None:
+                    found_dir = self._repo / found_dir
+                self._bench_run_dir = found_dir
+
+        phase = parse_bench_phase(line)
+        if phase and "Running benchmark route" in phase and self._bench_route_origin_epoch is None:
+            self._bench_route_origin_epoch = time.time()
+            self._bench_start_mono = time.monotonic()
+            self._bench_live_gpus.clear()
+
+        parsed_frame = parse_stats_frame_line(line, origin_epoch=self._bench_route_origin_epoch)
+        frame_sample: FrameSample | None = None
+        elapsed_s: float | None = None
+        if parsed_frame is not None:
+            ep, raw_sample = parsed_frame
+            # Skip pre-world loading/menu frames (high FPS, tiny draw counts).
+            if not (raw_sample.draws < 100.0 and raw_sample.fps > 200.0):
+                if self._bench_route_origin_epoch is None:
+                    self._bench_route_origin_epoch = ep if ep is not None else time.time()
+                    self._bench_start_mono = time.monotonic()
+                    self._bench_live_gpus.clear()
+                    elapsed_s = 0.0
+                elif ep is not None:
+                    elapsed_s = max(0.0, ep - self._bench_route_origin_epoch)
+                else:
+                    elapsed_s = max(0.0, time.monotonic() - self._bench_start_mono)
+                frame_sample = FrameSample(
+                    elapsed_s=elapsed_s,
+                    fps=raw_sample.fps,
+                    frame_ms=raw_sample.frame_ms,
+                    preparing_ms=raw_sample.preparing_ms,
+                    gpu_wait_ms=raw_sample.gpu_wait_ms,
+                    copy_ms=raw_sample.copy_ms,
+                    draws=raw_sample.draws,
+                    dropped=raw_sample.dropped,
+                    in_window=(elapsed_s >= self._bench_skip_s),
+                )
+                self._bench_live_frames.append(frame_sample)
+
+        self._benchmark.update_live_progress(
+            phase=phase,
+            elapsed_s=elapsed_s,
+            frame_sample=frame_sample,
+            log_line=line,
+        )
+
+    def _on_benchmark_finished(self, code: int) -> None:
+        self._benchmark_active = False
+        run_dir = self._bench_run_dir
+        frames = list(self._bench_live_frames)
+        gpus = list(self._bench_live_gpus)
+        self._bench_run_dir = None
+        self._bench_live_frames.clear()
+        self._bench_live_gpus.clear()
+        self._sync_running_ui()
+
+        def _persist_and_reload() -> None:
+            select_id = ""
+            if run_dir is not None and run_dir.is_dir():
+                select_id = run_dir.name
+                if frames or gpus:
+                    try:
+                        save_launcher_telemetry(run_dir, frames, gpus)
+                    except OSError:
+                        log.debug("Could not persist launcher_telemetry.json", exc_info=True)
+            GLib.idle_add(self._after_benchmark_persisted, code, select_id)
+
+        threading.Thread(target=_persist_and_reload, name="save-bench-telemetry", daemon=True).start()
+
+    def _after_benchmark_persisted(self, code: int, select_id: str) -> bool:
+        if code == 0:
+            self.toast("Benchmark finished — graphs and telemetry updated.")
+        else:
+            self.toast(f"Benchmark stopped (exit code {code}).")
+        if select_id:
+            self._pending_bench_select_id = select_id
+        self.refresh_all()
+        return GLib.SOURCE_REMOVE
+
     # --- Gamescope ---
 
     def detect_gamescope_async(self) -> None:
@@ -785,6 +1069,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cfg.gamescope = opts.to_mapping()
         self._cfg.save()
         self._settings.set_gamescope_hdr(curr_hdr)
+        self._sync_benchmark_context()
         if prev_hdr != curr_hdr and self._repo is not None:
             self.refresh_all()
 
@@ -972,6 +1257,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def _apply_hardware_profile(self, profile: HardwareProfile) -> bool:
         self._hw_profile = profile
+        self._benchmark.update_hardware(profile)
         self._rebuild_hardware_plan()
         return GLib.SOURCE_REMOVE
 
@@ -979,44 +1265,89 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._hw_profile is None:
             return
         self._hw_plan = generate_recommendations(self._hw_profile, self._doc)
-        sig = self._hw_profile.signature
-        declined = self._cfg.declined_hardware_signature == sig
+        has_existing_run_conf = bool(
+            self._doc is not None and self._doc.exists and bool(self._doc.explicit)
+        )
+        decision = evaluate_hardware_prompt(
+            self._hw_plan,
+            has_repo=self._repo is not None,
+            declined_signature=self._cfg.declined_hardware_signature,
+            declined_revision=self._cfg.declined_recommendation_revision,
+            acknowledged_low_vram_revision=self._cfg.acknowledged_low_vram_notice_revision,
+            previous_launcher_version=self._previous_launcher_version,
+            current_launcher_version=config.VERSION,
+            had_existing_config=self._had_existing_config,
+            has_existing_run_conf=has_existing_run_conf,
+        )
+        self._hw_prompt = decision
         self._hardware.update_plan(
             self._hw_plan,
             self._settings.display_settings,
-            declined=declined,
+            declined=decision.is_declined,
         )
-        show_banner = (
-            self._repo is not None
-            and not declined
-            and bool(self._hw_plan.actionable_changes)
-        )
-        if show_banner:
-            self.hardware_banner.set_title(
-                f"Detected {self._hw_profile.gpu.model} ({self._hw_profile.gpu.vram_gb_label}) — "
-                f"{len(self._hw_plan.actionable_changes)} optional recommended setting(s) available."
-            )
-        self.hardware_banner.set_revealed(show_banner)
+        if decision.show_banner:
+            self.hardware_banner.set_title(decision.banner_title)
+            self.hardware_banner.set_button_label(decision.banner_button_label)
+        self.hardware_banner.set_revealed(decision.show_banner)
 
-    @Gtk.Template.Callback()
-    def on_hardware_banner_clicked(self, _banner: Adw.Banner) -> None:
+        cfg_dirty = False
+        if self._cfg.last_launcher_version != config.VERSION:
+            self._cfg.last_launcher_version = config.VERSION
+            cfg_dirty = True
+
+        if (
+            self._repo is not None
+            and decision.is_compact_vram
+            and not self._hw_plan.actionable_changes
+            and self._cfg.acknowledged_low_vram_notice_revision < RECOMMENDATION_REVISION
+        ):
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            cfg_dirty = True
+
+        if decision.auto_prompt_dialog and not self._low_vram_dialog_shown:
+            self._low_vram_dialog_shown = True
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            cfg_dirty = True
+            self._cfg.save()
+            cfg_dirty = False
+            self._open_hardware_recommendations_dialog()
+
+        if cfg_dirty:
+            self._cfg.save()
+
+    def _open_hardware_recommendations_dialog(self) -> None:
         if self._hw_plan is None:
             return
+        decision = self._hw_prompt
         dialogs.show_hardware_recommendations_dialog(
             self,
             plan=self._hw_plan,
             display_settings=self._settings.display_settings,
             on_apply=self._apply_hardware_recommendations,
             on_decline=self._decline_hardware_recommendations,
+            heading=decision.dialog_heading if decision else "",
+            intro_override=decision.dialog_intro if decision else "",
+            apply_label=decision.dialog_apply_label if decision else "",
         )
 
+    @Gtk.Template.Callback()
+    def on_hardware_banner_clicked(self, _banner: Adw.Banner) -> None:
+        self._open_hardware_recommendations_dialog()
+
     def _apply_hardware_recommendations(self, edits: dict[str, str]) -> None:
+        if self._cfg.acknowledged_low_vram_notice_revision < RECOMMENDATION_REVISION:
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            self._cfg.last_launcher_version = config.VERSION
+            self._cfg.save()
         self._save_run_conf_edits(dict(edits))
         self.hardware_banner.set_revealed(False)
 
     def _decline_hardware_recommendations(self) -> None:
         if self._hw_profile is not None:
             self._cfg.declined_hardware_signature = self._hw_profile.signature
+            self._cfg.declined_recommendation_revision = RECOMMENDATION_REVISION
+            self._cfg.acknowledged_low_vram_notice_revision = RECOMMENDATION_REVISION
+            self._cfg.last_launcher_version = config.VERSION
             self._cfg.save()
         self.hardware_banner.set_revealed(False)
         self._rebuild_hardware_plan()

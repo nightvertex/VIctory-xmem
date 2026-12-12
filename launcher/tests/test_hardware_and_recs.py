@@ -14,7 +14,10 @@ from victory_launcher.core.hardware import (
     build_hardware_profile,
 )
 from victory_launcher.core.recommendations import (
+    RECOMMENDATION_REVISION,
+    evaluate_hardware_prompt,
     generate_recommendations,
+    is_compact_vram_gpu,
     needs_ui_plane_for_scaling,
     render_scale_exceeds_4k_budget,
 )
@@ -154,16 +157,221 @@ class HardwareAndRecommendationTests(unittest.TestCase):
             self.assertEqual(rec_map["CONSOLE"], "series-s")
             self.assertEqual(rec_map["VICTORY_MIP_DROP"], "1")
             self.assertEqual(rec_map["VICTORY_CORES"], "fast")
+            self.assertEqual(rec_map["VICTORY_TITLE_VRAM_MB"], "1024")
+            self.assertEqual(rec_map["VICTORY_TEXTURE_ROOM_PERCENT"], "80")
+            self.assertEqual(rec_map["VICTORY_TEXTURE_ROOM_CAP_PERCENT"], "86")
+            self.assertEqual(rec_map["VICTORY_TEXTURE_KEEP"], "line")
+            self.assertNotIn("VICTORY_FIDELITYFX_FRAMEGEN", rec_map)
+            self.assertNotIn("VICTORY_POOL_MOVE", rec_map)
+            self.assertTrue(plan.is_compact_vram)
+            self.assertTrue(is_compact_vram_gpu(profile.gpu))
+            self.assertTrue(
+                any(a.severity == "warning" and "8 GB VRAM" in a.title for a in plan.advisories)
+            )
             # Already matching entries are excluded from actionable_changes.
             actionable_keys = {r.key for r in plan.actionable_changes}
             self.assertNotIn("CONSOLE", actionable_keys)
             self.assertNotIn("VICTORY_BVH_BUILDER", actionable_keys)
             self.assertIn("VICTORY_MIP_DROP", actionable_keys)
+            self.assertIn("VICTORY_TITLE_VRAM_MB", actionable_keys)
+            self.assertIn("VICTORY_TEXTURE_ROOM_PERCENT", actionable_keys)
+            self.assertIn("VICTORY_TEXTURE_ROOM_CAP_PERCENT", actionable_keys)
+            self.assertIn("VICTORY_TEXTURE_KEEP", actionable_keys)
             # Generating recommendations never writes run.conf.
             self.assertEqual(
                 (repo / "run.conf").read_text(encoding="utf-8"),
                 "CONSOLE=series-s\nVICTORY_BVH_BUILDER=0\n",
             )
+
+    def test_8gb_gpu_disables_active_framegen_and_restores_pool_move(self) -> None:
+        cards = [
+            DrmCardInfo(
+                card_name="card1",
+                vendor_id="0x1002",
+                device_id="0x73ff",  # RX 6600 8 GB
+                vram_total_bytes=8176 * 1024**2,
+                vis_vram_total_bytes=8176 * 1024**2,
+            )
+        ]
+        profile = build_hardware_profile(
+            cards=cards,
+            connected_modes=["1920x1080"],
+            cpuinfo_text=_CPU_7800X3D,
+            meminfo_text="MemTotal:       32768000 kB\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "run.conf.default").write_text("", encoding="utf-8")
+            (repo / "run.conf").write_text(
+                "CONSOLE=series-x\nVICTORY_FIDELITYFX_FRAMEGEN=1\nVICTORY_POOL_MOVE=0\nVICTORY_RENDER_SCALE=0.75\n",
+                encoding="utf-8",
+            )
+            doc = RunConfDocument.load(repo)
+            plan = generate_recommendations(profile, doc)
+            rec_map = {r.key: r.recommended for r in plan.recommendations}
+            self.assertEqual(rec_map["CONSOLE"], "series-s")
+            self.assertEqual(rec_map["VICTORY_FIDELITYFX_FRAMEGEN"], "0")
+            self.assertEqual(rec_map["VICTORY_POOL_MOVE"], "1")
+            self.assertEqual(rec_map["VICTORY_RENDER_SCALE"], "")
+            self.assertEqual(rec_map["VICTORY_TITLE_VRAM_MB"], "1024")
+            # Must not touch VICTORY_HW_RT (which would trigger a 10-min shader/pipeline re-warm).
+            self.assertNotIn("VICTORY_HW_RT", rec_map)
+            # Applying the bundle unsets VICTORY_RENDER_SCALE and leaves zero actionable changes.
+            self.assertTrue(doc.save_changes(plan.to_edits()))
+            reloaded = RunConfDocument.load(repo)
+            self.assertNotIn("VICTORY_RENDER_SCALE", reloaded.explicit)
+            self.assertEqual(generate_recommendations(profile, reloaded).actionable_changes, [])
+
+    def test_8gb_prompt_and_existing_user_upgrade_flagging(self) -> None:
+        cards_8gb = [
+            DrmCardInfo(
+                card_name="card1",
+                vendor_id="0x1002",
+                device_id="0x7480",
+                vram_total_bytes=8176 * 1024**2,
+                vis_vram_total_bytes=8176 * 1024**2,
+            )
+        ]
+        profile_8gb = build_hardware_profile(
+            cards=cards_8gb,
+            connected_modes=["1920x1080"],
+            cpuinfo_text=_CPU_9600X,
+            meminfo_text="MemTotal:       32768000 kB\n",
+        )
+        plan_8gb = generate_recommendations(profile_8gb)
+
+        # 1. Fresh 8 GB user gets banner + one-time auto-prompt dialog.
+        fresh = evaluate_hardware_prompt(
+            plan_8gb,
+            has_repo=True,
+            declined_signature="",
+            declined_revision=0,
+            acknowledged_low_vram_revision=0,
+            previous_launcher_version="",
+            current_launcher_version="0.3.1",
+            had_existing_config=False,
+            has_existing_run_conf=False,
+        )
+        self.assertTrue(fresh.show_banner)
+        self.assertTrue(fresh.auto_prompt_dialog)
+        self.assertFalse(fresh.is_upgrade_notice)
+        self.assertIn("8 GB", fresh.banner_title)
+        self.assertEqual(fresh.banner_button_label, "Apply 8 GB Profile")
+
+        # 2. Existing 8 GB user updating from 0.3.0 who previously declined (rev 0):
+        #    stale decline is superseded once and flagged as an updated 8 GB profile.
+        upgraded = evaluate_hardware_prompt(
+            plan_8gb,
+            has_repo=True,
+            declined_signature=profile_8gb.signature,
+            declined_revision=0,
+            acknowledged_low_vram_revision=0,
+            previous_launcher_version="0.3.0",
+            current_launcher_version="0.3.1",
+            had_existing_config=True,
+            has_existing_run_conf=True,
+        )
+        self.assertTrue(upgraded.show_banner)
+        self.assertTrue(upgraded.auto_prompt_dialog)
+        self.assertFalse(upgraded.is_declined)
+        self.assertTrue(upgraded.is_upgrade_notice)
+        self.assertIn("Updated", upgraded.banner_title)
+        self.assertEqual(upgraded.banner_button_label, "Review 8 GB Profile")
+
+        # 3. After closing the one-time dialog without applying/declining:
+        #    no repeat popup, but the banner remains visible until Apply or Decline.
+        ack_only = evaluate_hardware_prompt(
+            plan_8gb,
+            has_repo=True,
+            declined_signature="",
+            declined_revision=0,
+            acknowledged_low_vram_revision=RECOMMENDATION_REVISION,
+            previous_launcher_version="0.3.1",
+            current_launcher_version="0.3.1",
+            had_existing_config=True,
+            has_existing_run_conf=True,
+        )
+        self.assertTrue(ack_only.show_banner)
+        self.assertFalse(ack_only.auto_prompt_dialog)
+
+        # 4. After explicitly declining the current revision: neither banner nor dialog shows.
+        declined_cur = evaluate_hardware_prompt(
+            plan_8gb,
+            has_repo=True,
+            declined_signature=profile_8gb.signature,
+            declined_revision=RECOMMENDATION_REVISION,
+            acknowledged_low_vram_revision=RECOMMENDATION_REVISION,
+            previous_launcher_version="0.3.1",
+            current_launcher_version="0.3.1",
+            had_existing_config=True,
+            has_existing_run_conf=True,
+        )
+        self.assertFalse(declined_cur.show_banner)
+        self.assertFalse(declined_cur.auto_prompt_dialog)
+        self.assertTrue(declined_cur.is_declined)
+
+        # 5. Existing 8 GB user whose run.conf already matches every recommended key: silent.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "run.conf.default").write_text("", encoding="utf-8")
+            (repo / "run.conf").write_text(
+                "".join(f"{r.key}={r.recommended}\n" for r in plan_8gb.recommendations),
+                encoding="utf-8",
+            )
+            matched_doc = RunConfDocument.load(repo)
+            matched_plan = generate_recommendations(profile_8gb, matched_doc)
+            self.assertEqual(matched_plan.actionable_changes, [])
+            matched = evaluate_hardware_prompt(
+                matched_plan,
+                has_repo=True,
+                declined_signature="",
+                declined_revision=0,
+                acknowledged_low_vram_revision=0,
+                previous_launcher_version="0.3.0",
+                current_launcher_version="0.3.1",
+                had_existing_config=True,
+                has_existing_run_conf=True,
+            )
+            self.assertFalse(matched.show_banner)
+            self.assertFalse(matched.auto_prompt_dialog)
+
+        # 6. High-VRAM (20 GB) GPU never auto-prompts and honors legacy decline.
+        cards_20gb = [
+            DrmCardInfo(
+                card_name="card1",
+                vendor_id="0x1002",
+                device_id="0x744c",
+                vram_total_bytes=21458059264,
+                vis_vram_total_bytes=21458059264,
+            )
+        ]
+        profile_20gb = build_hardware_profile(
+            cards=cards_20gb,
+            connected_modes=["2560x1440"],
+            cpuinfo_text=_CPU_7800X3D,
+            meminfo_text="MemTotal:       32768000 kB\n",
+        )
+        plan_20gb = generate_recommendations(profile_20gb)
+        self.assertFalse(plan_20gb.is_compact_vram)
+        hi_fresh = evaluate_hardware_prompt(
+            plan_20gb,
+            has_repo=True,
+            declined_signature="",
+            declined_revision=0,
+            acknowledged_low_vram_revision=0,
+        )
+        self.assertTrue(hi_fresh.show_banner)
+        self.assertFalse(hi_fresh.auto_prompt_dialog)
+        hi_declined = evaluate_hardware_prompt(
+            plan_20gb,
+            has_repo=True,
+            declined_signature=profile_20gb.signature,
+            declined_revision=0,
+            acknowledged_low_vram_revision=0,
+        )
+        self.assertFalse(hi_declined.show_banner)
+        self.assertFalse(hi_declined.auto_prompt_dialog)
+        self.assertTrue(hi_declined.is_declined)
 
     def test_nvidia_gpu_emits_error_advisory(self) -> None:
         cards = [

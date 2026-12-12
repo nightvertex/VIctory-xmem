@@ -112,12 +112,12 @@ case "$preset" in
     ;;
   *) echo "warning: unknown preset '$preset' (potato, low, medium, high, ultra, custom)" >&2;;
 esac
-mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
+mkdir -p "$state/cache" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 # Word of a pad plugged in during play comes from udev by a socket, which does
 # not reach the network namespace below: SDL is to watch /dev/input instead.
 export SDL_JOYSTICK_DISABLE_UDEV=1
-export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")
+export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache")
 export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dxil.dll")
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
@@ -139,6 +139,22 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Resolve DATA_DIR (or a POSIX VICTORY_DATA_DIR) through realpath before passing
+# Z:\... to Wine: Wine's GetFinalPathNameByHandleW does not dereference POSIX
+# symlinks on Z:, which otherwise makes ensure_outside_repo() reject symlinks
+# placed under the checkout even when they point outside it (#1095).
+if [ -z "${VICTORY_DATA_DIR:-}" ]; then
+  data_dir=${DATA_DIR:-$state/data}
+  data_dir=${data_dir/#\~/$HOME}
+  resolved_data_dir=$(realpath -m -- "$data_dir")
+  mkdir -p "$resolved_data_dir"
+  export VICTORY_DATA_DIR=$(win "$resolved_data_dir")
+elif [[ $VICTORY_DATA_DIR == /* || $VICTORY_DATA_DIR == ~* ]]; then
+  data_dir=${VICTORY_DATA_DIR/#\~/$HOME}
+  resolved_data_dir=$(realpath -m -- "$data_dir")
+  mkdir -p "$resolved_data_dir"
+  export VICTORY_DATA_DIR=$(win "$resolved_data_dir")
+fi
 # Hardware ray tracing (DXR 1.1) is the default RT path; VICTORY_HW_RT=0 falls
 # back to software RT, and GPUs lacking DXR 1.1 fall back automatically inside victory.exe.
 if [ "${VICTORY_HW_RT:-1}" != 0 ]; then

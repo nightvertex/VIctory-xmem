@@ -666,6 +666,25 @@ def check_clean_for_pull(repo: Path) -> tuple[bool, str]:
     return can_safely_fast_forward(res.stdout)
 
 
+def open_path(path: Path) -> tuple[bool, str]:
+    """Open an existing file or folder on the host via `xdg-open`."""
+    if not path.exists():
+        return False, f"Path does not exist: {path}"
+    cmd = open_path_command(path)
+    argv = cmd.to_spawn_argv(in_flatpak=in_flatpak())
+    try:
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"Could not open {path.name}: {exc}"
+    return True, str(path)
+
+
 def open_directory(path: Path, *, create: bool = True) -> tuple[bool, str]:
     """Open `path` in the host desktop file manager (creating it first if requested)."""
     try:

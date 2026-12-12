@@ -244,7 +244,7 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             }
         } else if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.path().is_dir() {
                 committed.push(n);
             }
         }
@@ -457,7 +457,7 @@ impl Provider {
         let root = saves
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
-        std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
+        std::fs::create_dir_all(&root).map_err(|e| io_error(&root, &e))?;
         let _saves = saves_lock();
         containers(&root); // converts old containers now
         Ok(Provider { root })
@@ -1683,6 +1683,39 @@ mod tests {
                 "two".into(),
                 vec![("a".into(), "new a".into()), ("b".into(), "old b".into())],
             ))
+        );
+    }
+
+    #[test]
+    fn symlinked_saves_root_reads_and_writes() {
+        let holder = tempfile::tempdir().unwrap();
+        let target = holder.path().join("external-saves");
+        std::fs::create_dir(&target).unwrap();
+        let link = holder.path().join("saves");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&target, &link);
+        if let Err(e) = linked {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                return; // Unprivileged Windows host without Developer Mode
+            }
+            panic!("creating test symlink: {e}");
+        }
+
+        let p = Provider::open(&link, Some("scid")).unwrap();
+        assert_eq!(update(&p.root, "one", &[("a", Some("saved"))]), S_OK);
+        assert_eq!(
+            state(&p.root),
+            Some(("one".into(), vec![("a".into(), "saved".into())]))
+        );
+        // The data landed in the symlink target.
+        let target_root = target
+            .join(format!("{:016X}", xuser::XUID))
+            .join("scid");
+        assert_eq!(
+            state(&target_root),
+            Some(("one".into(), vec![("a".into(), "saved".into())]))
         );
     }
 }

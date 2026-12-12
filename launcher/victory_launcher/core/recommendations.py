@@ -11,8 +11,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from victory_launcher.core.hardware import GpuArch, GpuVendor, HardwareProfile, RebarStatus
+from victory_launcher.core.hardware import GpuArch, GpuInfo, GpuVendor, HardwareProfile, RebarStatus
 from victory_launcher.core.run_conf import RunConfDocument
+
+# Increment when hardware recommendations add important stability/VRAM fixes so
+# existing users on affected GPUs (such as 8 GB VRAM cards) are flagged after
+# updating Xmemlauncher even if they previously dismissed an older prompt.
+RECOMMENDATION_REVISION = 2
+LOW_VRAM_THRESHOLD_GIB = 9.5
 
 SUPPORTED_RESOLUTIONS: tuple[tuple[int, int, str], ...] = (
     (1280, 720, "1280x720"),
@@ -56,6 +62,11 @@ class RecommendationPlan:
     recommendations: tuple[SettingRecommendation, ...]
 
     @property
+    def is_compact_vram(self) -> bool:
+        """True when the detected GPU is a ≤8 GB AMD card needing compact VRAM limits."""
+        return is_compact_vram_gpu(self.profile.gpu)
+
+    @property
     def actionable_changes(self) -> list[SettingRecommendation]:
         """Recommendations that actually differ from the user's current `run.conf`."""
         return [r for r in self.recommendations if not r.already_matches]
@@ -68,6 +79,140 @@ class RecommendationPlan:
                 continue
             out[rec.key] = rec.recommended
         return out
+
+
+def is_compact_vram_gpu(gpu: GpuInfo) -> bool:
+    """Return True for detected AMD GPUs with >0 and <9.5 GiB VRAM (6–8 GB class)."""
+    if gpu.vendor is not GpuVendor.AMD or gpu.vram_mib <= 0:
+        return False
+    return (gpu.vram_mib / 1024.0) < LOW_VRAM_THRESHOLD_GIB
+
+
+@dataclass(frozen=True)
+class HardwarePromptDecision:
+    """How the launcher should present hardware recommendations on startup/refresh."""
+
+    show_banner: bool
+    auto_prompt_dialog: bool
+    is_declined: bool
+    is_compact_vram: bool
+    is_upgrade_notice: bool
+    banner_title: str
+    banner_button_label: str
+    dialog_heading: str
+    dialog_intro: str
+    dialog_apply_label: str
+
+
+def evaluate_hardware_prompt(
+    plan: RecommendationPlan,
+    *,
+    has_repo: bool,
+    declined_signature: str,
+    declined_revision: int = 0,
+    acknowledged_low_vram_revision: int = 0,
+    previous_launcher_version: str = "",
+    current_launcher_version: str = "",
+    had_existing_config: bool = False,
+    has_existing_run_conf: bool = False,
+) -> HardwarePromptDecision:
+    """Decide banner visibility, upgrade flagging, and one-time 8 GB startup notice.
+
+    Pure decision logic so unit tests can cover fresh installs, launcher updates
+    from earlier versions, previously declined prompts, and already-tuned configs.
+    """
+    hw = plan.profile
+    sig = hw.signature
+    compact_vram = plan.is_compact_vram
+    changes = plan.actionable_changes
+    change_count = len(changes)
+
+    same_sig_declined = bool(declined_signature and declined_signature == sig)
+    if compact_vram:
+        # An older decline predating the 8 GB VRAM profile revision is superseded once
+        # so existing users updating Xmemlauncher are informed of the new 8 GB settings.
+        is_declined = same_sig_declined and declined_revision >= RECOMMENDATION_REVISION
+    else:
+        is_declined = same_sig_declined
+
+    version_upgraded = bool(
+        previous_launcher_version
+        and current_launcher_version
+        and previous_launcher_version != current_launcher_version
+    )
+    is_upgrade_notice = bool(
+        compact_vram
+        and (
+            version_upgraded
+            or had_existing_config
+            or has_existing_run_conf
+            or same_sig_declined
+        )
+    )
+
+    show_banner = bool(has_repo and not is_declined and change_count > 0)
+    auto_prompt_dialog = bool(
+        show_banner
+        and compact_vram
+        and acknowledged_low_vram_revision < RECOMMENDATION_REVISION
+    )
+
+    if compact_vram:
+        if is_upgrade_notice:
+            banner_title = (
+                f"Updated {hw.gpu.vram_gb_label} VRAM profile for {hw.gpu.model} — "
+                f"{change_count} setting(s) recommended to avoid VRAM crashes."
+            )
+            banner_button_label = "Review 8 GB Profile"
+            dialog_heading = f"Updated {hw.gpu.vram_gb_label} VRAM Profile Available"
+            dialog_intro = (
+                f"Xmemlauncher updated its auto-detected {hw.gpu.vram_gb_label} VRAM profile for "
+                f"{hw.gpu.model}. Your current run.conf differs on {change_count} setting(s) "
+                "(such as Series S profile, title VRAM limit, texture eviction caps, mip drop, "
+                "or ray tracing) that prevent 0–1 FPS thrashing and amdgpu out-of-memory crashes "
+                "without forcing a shader re-warm. Nothing is written unless you click Apply."
+            )
+        else:
+            banner_title = (
+                f"{hw.gpu.vram_gb_label} VRAM detected ({hw.gpu.model}) — "
+                f"apply {change_count} recommended setting(s) for stable play."
+            )
+            banner_button_label = "Apply 8 GB Profile"
+            dialog_heading = f"{hw.gpu.vram_gb_label} VRAM Settings Detected"
+            dialog_intro = (
+                f"Detected {hw.gpu.model} ({hw.gpu.arch.value}, {hw.gpu.vram_gb_label}). "
+                "Stock defaults target 16–20 GB cards and can stall or crash with out-of-memory "
+                "errors on 8 GB GPUs. Apply this pre-tuned Series S 8 GB profile below (no shader "
+                "re-warm required), or uncheck anything you want to keep."
+            )
+        dialog_apply_label = "Apply 8 GB Settings to run.conf"
+    else:
+        banner_title = (
+            f"Detected {hw.gpu.model} ({hw.gpu.vram_gb_label}) — "
+            f"{change_count} optional recommended setting(s) available."
+        )
+        banner_button_label = "Review Recommendations"
+        dialog_heading = "Recommended Settings for Your Hardware"
+        dialog_intro = (
+            f"Detected {hw.gpu.model} ({hw.gpu.arch.value}, {hw.gpu.vram_gb_label}), "
+            f"{hw.cpu.model}, {hw.ram_gb_label} RAM"
+            + (f", {hw.display_resolution}" if hw.display_resolution else "")
+            + ". Nothing is written to run.conf unless you click Apply."
+        )
+        dialog_apply_label = "Apply Selected to run.conf"
+
+    return HardwarePromptDecision(
+        show_banner=show_banner,
+        auto_prompt_dialog=auto_prompt_dialog,
+        is_declined=is_declined,
+        is_compact_vram=compact_vram,
+        is_upgrade_notice=is_upgrade_notice,
+        banner_title=banner_title,
+        banner_button_label=banner_button_label,
+        dialog_heading=dialog_heading,
+        dialog_intro=dialog_intro,
+        dialog_apply_label=dialog_apply_label,
+    )
 
 
 def needs_ui_plane_for_scaling(
@@ -239,6 +384,21 @@ def generate_recommendations(
             )
         )
 
+    if gpu.vendor is GpuVendor.AMD and is_compact_vram_gpu(gpu):
+        advisories.append(
+            HardwareAdvisory(
+                severity="warning",
+                title=f"{gpu.vram_gb_label} VRAM GPU detected — compact VRAM settings recommended",
+                detail=(
+                    f"Detected {gpu.model} ({gpu.vram_gb_label}). Stock defaults target 16–20 GB cards and can "
+                    "overflow 8 GB VRAM into 0–1 FPS thrashing or amdgpu -ENOMEM crashes. The 8 GB profile below "
+                    "uses Series S, Low detail, Mip Drop 1, RT off (without forcing a shader re-warm), a 1024 MiB "
+                    "title VRAM cap, and 80%/86% texture limits. If background apps or recorders still push VRAM "
+                    "over the limit, also set Static Title VRAM Pools (VICTORY_STATIC_VRAM=0) in Game Settings."
+                ),
+            )
+        )
+
     if gpu.arch is GpuArch.RDNA4:
         advisories.append(
             HardwareAdvisory(
@@ -352,14 +512,56 @@ def generate_recommendations(
     else:
         tier_label = "Entry / Compact VRAM (≤8 GB)"
         target_res = normalize_output_resolution(profile.display_resolution, max_height=1080)
-        add("CONSOLE", "series-s", "Xbox Series S profile cuts both VRAM and system RAM requirements substantially.")
-        add("VICTORY_PRESET", "low", "Low detail preset keeps GPU draw calls and VRAM within 8 GB limits.")
-        add("VICTORY_OUTPUT", target_res, "1080p maximum output matches Series S profile.")
-        add("VICTORY_FULLSCREEN", "1", "Borderless fullscreen mode.")
+        add("CONSOLE", "series-s", "Xbox Series S profile cuts render-target and streaming VRAM/RAM budgets for 8 GB cards.")
+        add("VICTORY_PRESET", "low", "Low detail preset trims shadows, foliage, and draw calls to fit 8 GB VRAM.")
+        add("VICTORY_OUTPUT", target_res, "1080p maximum output matches Series S and keeps render targets compact.")
+        add("VICTORY_FULLSCREEN", "1", "Borderless fullscreen mode avoids extra compositor buffers.")
         add("VICTORY_FULLSCREEN_RES", target_res, "Matches output size.")
-        add("VICTORY_FSR", "performance", "FSR 4 Performance maximizes FPS on compact GPUs.")
-        add("VICTORY_BVH_BUILDER", "0", "Ray tracing off for playable performance and VRAM safety.")
-        add("VICTORY_MIP_DROP", "1", "Saves critical VRAM on ≤8 GB cards.")
+        add("VICTORY_FSR", "performance", "FSR 4 Performance minimizes internal render-target VRAM and boosts FPS on 8 GB GPUs.")
+        if explicit.get("VICTORY_RENDER_SCALE"):
+            add(
+                "VICTORY_RENDER_SCALE",
+                "",
+                "Clears Built-in Render Scale because custom render scales crash at startup on Xbox Series S.",
+            )
+        add(
+            "VICTORY_BVH_BUILDER",
+            "0",
+            "Disables ray-tracing BVH builds (saves ~1–1.5 GiB VRAM) without invalidating your shader cache.",
+        )
+        if explicit.get("VICTORY_FIDELITYFX_FRAMEGEN") == "1":
+            add(
+                "VICTORY_FIDELITYFX_FRAMEGEN",
+                "0",
+                "Turns off Frame Generation on 8 GB cards to save ~200–400 MiB of swapchain and history VRAM.",
+            )
+        add("VICTORY_MIP_DROP", "1", "Drops the finest streamed texture mip band to prevent VRAM ceiling stalls on 8 GB cards.")
+        if explicit.get("VICTORY_POOL_MOVE") == "0":
+            add(
+                "VICTORY_POOL_MOVE",
+                "1",
+                "Re-enables sparse 64 MiB texture heap compaction to reclaim ~1–2 GiB of VRAM during play.",
+            )
+        add(
+            "VICTORY_TITLE_VRAM_MB",
+            "1024",
+            "Caps title unified-memory VRAM to 1024 MiB (down from ~2555 MiB default), freeing ~1 GiB on 8 GB cards.",
+        )
+        add(
+            "VICTORY_TEXTURE_ROOM_PERCENT",
+            "80",
+            "Starts texture eviction at 80% VRAM budget (instead of 86%) to leave headroom for the Linux desktop.",
+        )
+        add(
+            "VICTORY_TEXTURE_ROOM_CAP_PERCENT",
+            "86",
+            "Stops texture uploads at 86% VRAM budget (instead of 92%) to prevent amdgpu framebuffer -ENOMEM crashes.",
+        )
+        add(
+            "VICTORY_TEXTURE_KEEP",
+            "line",
+            "Aligns idle texture cleanup with the lowered 80% soft limit instead of the legacy 86% threshold.",
+        )
 
     # --- HUD Scaling Below 4K ---
     if target_res != "3840x2160":

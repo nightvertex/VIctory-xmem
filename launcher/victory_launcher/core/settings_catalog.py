@@ -971,6 +971,94 @@ _CURATED: dict[str, SettingMeta] = {
         },
         impacts=("VRAM: High", "Texture sharpness"),
     ),
+    "VICTORY_TITLE_VRAM_MB": SettingMeta(
+        key="VICTORY_TITLE_VRAM_MB",
+        title="Title VRAM Budget (MiB)",
+        group="Performance & Memory",
+        summary=(
+            "Caps how much GPU VRAM is reserved for console unified memory pools (clamped between 1024 MiB and "
+            "VRAM minus 4 GiB). Unset reserves ~2.5 GiB on 8 GB cards; setting 1024 MiB frees ~1 GiB for "
+            "render targets, textures, and the Linux desktop."
+        ),
+        default_label="Default (Auto by VRAM size)",
+        choice_labels={
+            "1024": "1024 MiB — Compact (8 GB GPUs)",
+            "1536": "1536 MiB — Tight (8–12 GB)",
+            "2048": "2048 MiB — Balanced (12 GB)",
+            "3072": "3072 MiB — Moderate (12–16 GB)",
+            "4096": "4096 MiB — Generous (16 GB)",
+            "6144": "6144 MiB — Large (16–20 GB)",
+            "8192": "8192 MiB — Full (20 GB+)",
+        },
+        impacts=("VRAM: High", "8 GB stability"),
+    ),
+    "VICTORY_STATIC_VRAM": SettingMeta(
+        key="VICTORY_STATIC_VRAM",
+        title="Static Title VRAM Pools",
+        group="Performance & Memory",
+        summary=(
+            "Places static write-combined title pools in contiguous VRAM by default. Turning this OFF keeps them "
+            "in system RAM, freeing up to ~1.7 GiB of VRAM on 8 GB cards if you still hit VRAM limits."
+        ),
+        default_label="Default (On — Contiguous VRAM)",
+        choice_labels={
+            "0": "Off — Keep in RAM (max VRAM)",
+            "1": "On — Contiguous VRAM (default)",
+        },
+        impacts=("VRAM: High", "PCIe bandwidth"),
+    ),
+    "VICTORY_TEXTURE_ROOM_PERCENT": SettingMeta(
+        key="VICTORY_TEXTURE_ROOM_PERCENT",
+        title="Texture VRAM Soft Limit (%)",
+        group="Performance & Memory",
+        summary=(
+            "VRAM budget percentage where new host textures pause and idle cleanup starts. Unset uses 86% below "
+            "16 GiB VRAM and 90% on 16 GiB+ cards. Lowering to 80% on 8 GB cards leaves desktop headroom."
+        ),
+        default_label="Default (Auto: 86% / 90%)",
+        choice_labels={
+            "72": "72% — Very conservative",
+            "76": "76% — Conservative",
+            "80": "80% — Recommended for 8 GB",
+            "84": "84% — Balanced low-VRAM",
+            "86": "86% — Default (<16 GiB)",
+            "90": "90% — Default (16 GiB+)",
+        },
+        impacts=("VRAM: High", "Texture streaming"),
+    ),
+    "VICTORY_TEXTURE_ROOM_CAP_PERCENT": SettingMeta(
+        key="VICTORY_TEXTURE_ROOM_CAP_PERCENT",
+        title="Texture VRAM Hard Cap (%)",
+        group="Performance & Memory",
+        summary=(
+            "Hard VRAM usage ceiling where texture uploads stop completely. Unset uses 92% below 16 GiB and 94% "
+            "above. Setting 86% on 8 GB cards prevents amdgpu framebuffer out-of-memory crashes."
+        ),
+        default_label="Default (Auto: 92% / 94%)",
+        choice_labels={
+            "80": "80% — Maximum safety margin",
+            "84": "84% — Conservative",
+            "86": "86% — Recommended for 8 GB",
+            "90": "90% — Tight headroom",
+            "92": "92% — Default (<16 GiB)",
+            "94": "94% — Default (16 GiB+)",
+        },
+        impacts=("VRAM: High", "Crash prevention"),
+    ),
+    "VICTORY_TEXTURE_KEEP": SettingMeta(
+        key="VICTORY_TEXTURE_KEEP",
+        title="Texture Idle Eviction Line",
+        group="Performance & Memory",
+        summary=(
+            "Makes idle texture cleanup follow your lowered Texture VRAM Soft Limit instead of waiting for the "
+            "fixed 86% legacy threshold. Set to 'Follow Soft Limit' whenever Soft Limit is below 86%."
+        ),
+        default_label="Default (Fixed 86% legacy)",
+        choice_labels={
+            "line": "Follow Soft Limit (8 GB)",
+        },
+        impacts=("VRAM: Medium",),
+    ),
     "VICTORY_POOL_MOVE": SettingMeta(
         key="VICTORY_POOL_MOVE",
         title="Compact Fragmented Texture VRAM",

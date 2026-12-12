@@ -217,6 +217,46 @@ class DiagnosticsTests(unittest.TestCase):
         ).query)
         self.assertIn(exit_line, query["title"][0])
 
+    def test_issue_title_prefers_exception_and_watchdog_over_wine_exit(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        exc = "VIctory: unhandled exception 0x80000003 at victory-image-b99f876b74d4a77f.dll+0x31f50"
+        wine_exit = "Wine exited with code 3 (client: ~/.local/share/Steam/GE-Proton11-17/files/bin/wine)"
+        play_exit = "=== VIctory Play exited with code 3 ==="
+        report = DiagnosticReport(text="", highlights=find_highlights([exc, wine_exit, play_exit]))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        # Keep the full +0x31f50 offset intact instead of cutting off at 80 chars or showing Wine exit.
+        self.assertIn("+0x31f50", query["title"][0])
+        self.assertNotIn("Wine exited with code", query["title"][0])
+        self.assertIn(wine_exit, query["body"][0])
+
+        # Watchdog & startup hang-watch lines are captured in highlights and surfaced over Wine exit.
+        hang = "VIctory: hang watch: no first frame begun after 20 s (startup stall); every thread's stack:"
+        wd_exc = "VIctory: unhandled exception 0xc0000005 at victory-image-b99f876b74d4a77f.dll+0x2215c35 (write 0x0: nothing mapped there)"
+        wd_why = "  title hang watchdog: no frame heartbeat for 30 s; the cause is the thread that stopped, not this one"
+        wd_wine = "Wine exited with code 5 (client: ~/.steam/Proton - Experimental/files/bin/wine)"
+        wd_play = "=== VIctory Play exited with code 5 ==="
+        wd_report = DiagnosticReport(
+            text="",
+            highlights=find_highlights([hang, wd_exc, wd_why, wd_wine, wd_play]),
+        )
+        self.assertTrue(any("startup stall" in line for line in wd_report.highlights))
+        self.assertTrue(any("title hang watchdog:" in line for line in wd_report.highlights))
+        wd_query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(wd_report, filename="r.txt")
+        ).query)
+        self.assertIn("title hang watchdog: no frame heartbeat for 30 s", wd_query["title"][0])
+        self.assertIn("+0x2215c35", wd_query["body"][0])
+
+        # When only Wine exit + Play exit exist, Wine exit still wins over the Play wrapper.
+        wine_only = DiagnosticReport(text="", highlights=find_highlights([wine_exit, play_exit]))
+        wine_query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(wine_only, filename="r.txt")
+        ).query)
+        self.assertIn("Wine exited with code 3", wine_query["title"][0])
+
     def test_gpu_recovery_title_preserves_nearby_fault(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 

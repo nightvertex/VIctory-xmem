@@ -49,6 +49,11 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
                 icon-name: "media-playback-start-symbolic";
               }
 
+              Adw.SidebarItem benchmark_item {
+                title: "Benchmarks";
+                icon-name: "power-profile-performance-symbolic";
+              }
+
               Adw.SidebarItem settings_item {
                 title: "Game Settings";
                 icon-name: "preferences-system-symbolic";
@@ -146,6 +151,13 @@ template $VictoryLauncherWindow: Adw.ApplicationWindow {
             StackPage {
               name: "dashboard";
               child: Box dashboard_slot {
+                orientation: vertical;
+              };
+            }
+
+            StackPage {
+              name: "benchmark";
+              child: Box benchmark_slot {
                 orientation: vertical;
               };
             }

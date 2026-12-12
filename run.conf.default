@@ -11,6 +11,7 @@
 # run.conf, e.g.:
 #   GAME=/path/to/your/dump
 #   PROTON=/path/to/proton  (optional override; auto-detects Proton-CachyOS / GE-Proton / Steam Proton)
+#   DATA_DIR=/path/to/data  (optional override for saves & storage; defaults to local/data)
 
 # Steam Overlay/Input: preserve your host UID for Steam-launched Proton play.
 # STEAM_UID_MAP=auto (default); 1 forces current UID with Proton, 0 retains root mapping.
@@ -340,6 +341,37 @@ VICTORY_PLACED_COPIED=
 # choices: 0|1|2
 # label: Texture mip drop
 VICTORY_MIP_DROP=0
+
+# Card VRAM budget reserved for title unified memory in MiB (clamped to [1024, VRAM - 4096]).
+# Unset uses VRAM - 12 GiB above 14 GiB cards, or 5/16 of VRAM (~2560 MiB on 8 GB cards).
+# Setting 1024 on 8 GB GPUs frees ~1 GiB of VRAM for render targets and textures.
+# choices: 1024|1536|2048|3072|4096|6144|8192
+# label: Title VRAM budget (MiB)
+VICTORY_TITLE_VRAM_MB=
+
+# Keep static write-combined title pools in contiguous VRAM (1: default) or in system RAM (0).
+# Setting 0 frees up to ~1.7 GiB of VRAM on 8 GB GPUs at some PCIe bandwidth cost.
+# choices: 0|1
+# label: Static title VRAM pools
+VICTORY_STATIC_VRAM=
+
+# VRAM usage percentage where new host textures pause and idle cleanup begins.
+# Unset: 86% below 16 GiB budgets, 90% on 16 GiB+ budgets. Lower to 80 on 8 GB GPUs.
+# choices: 72|76|80|84|86|90
+# label: Texture VRAM soft limit (%)
+VICTORY_TEXTURE_ROOM_PERCENT=
+
+# Hard VRAM usage ceiling (%) where texture uploads stop (unset: 92% below 16 GiB, 94% above).
+# Lower to 86 on 8 GB GPUs to prevent amdgpu framebuffer out-of-memory crashes.
+# choices: 80|84|86|90|92|94
+# label: Texture VRAM hard cap (%)
+VICTORY_TEXTURE_ROOM_CAP_PERCENT=
+
+# Align idle texture eviction with VICTORY_TEXTURE_ROOM_PERCENT ('line') instead of the fixed
+# 86% legacy eviction threshold. Pair with lowered Texture VRAM soft limits on 8 GB GPUs.
+# choices: line
+# label: Texture eviction line
+VICTORY_TEXTURE_KEEP=
 
 # Keep individual GPU-written mips through deferred uploads (0: off).
 # label: Keep GPU-written mips

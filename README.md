@@ -315,8 +315,7 @@ Open Folder on the launcher's Play & Status page opens:
 local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/
 ```
 
-Only `local/data` comes with the repository, empty. The game makes the folders under it the first time it opens its
-saves, so after your first start the whole path is there.
+`local/data` is created on demand by `./run.sh` (and is git-ignored), so you can symlink `local/data` or any subfolder under it to an external folder, or set `DATA_DIR=/path/to/data` in `run.conf` to store saves outside the checkout. The game makes the folders under it the first time it opens its saves, so after your first start the whole path is there.
 
 To use a save you already have, copy it into that folder while the game is closed. Before a first start the folder
 does not exist yet, so make it yourself:
@@ -330,8 +329,7 @@ folder per version. Copy all of them, as they are, from the same place in the ot
 older VIctory, without the `~`, are converted the next time the game starts.
 
 To back up your saves, run `./tools/backup-saves.sh`: it writes the saves and the game's settings to `saves-backup/`
-in this checkout and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and
-`./setup.sh` never touch it, because git ignores everything under `local/` except the empty `local/data` itself.
+in this checkout (dereferencing symlinks and honoring `DATA_DIR` from `run.conf`) and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and `./setup.sh` never touch it, because git ignores everything under `local/`.
 
 ## Settings you will probably want
 
@@ -759,6 +757,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `RADV_QUEUE_BO_LOG=<file>` | Appends queue-owned preamble/scratch/ring BO lifecycle and last-fence busy/completion records to `<file>` for GPUVM fault forensics. Off by default |
 | `RADV_SHADER_VA_LOG=<file>` | Appends compiled RADV shader binary VA ranges (`[va_start, va_end)`) and stage/hash metadata to `<file>` for GPUVM instruction-page fault forensics. Off by default |
 | `VICTORY_RADV_BRIDGES=<mask>` | On by default (`15` on patched RADV; `0` disables): bitmask of direct DXIL → `dxil-spirv` → RADV hardware shader bridges (`1` = `RADV.alu` `fma_f32_to_f16_amd`, `2` = `RADV.tex_gather` for `image_gather4`/`_l`/`_l_o`/`_b`, `4` = `RADV.cube_raw` pre-projected cube coords + native `image_sample_d`, `8` = `RADV.alu` `pack_2xf16`/`f32_to_f16_lo` feeding RADV's native hardware `d16` pass). Included in the shader cache key |
+| `VICTORY_NO_FWPOOL_GUARD=1` | Disable the load-time re-entrant `CRITICAL_SECTION` guard on `title+0x5247960` (8-worker `fwPool` archetype race fix; active by default on build 1.0.2.1). Set to `1` only for A/B comparison or troubleshooting |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include
 write-free buffer / host-table `FIXED` reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS` pass.

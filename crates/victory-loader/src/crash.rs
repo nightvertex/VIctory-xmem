@@ -557,6 +557,17 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     unsafe { report("unhandled exception", info, true) };
 }
 
+/// Up to 15 bytes starting at `at`, stopping at the end of `at`'s 4 KiB page.
+///
+/// # Safety
+/// `at`'s page is readable.
+unsafe fn instruction_slice_in_page(at: usize) -> Vec<u8> {
+    let n = (0x1000 - (at & 0xfff)).min(15);
+    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
+    // says is readable.
+    unsafe { std::slice::from_raw_parts(at as *const u8, n) }.to_vec()
+}
+
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
 /// but none past the end of `at`'s page: the next page may not be mapped.
 /// For an instruction the CPU refused, they name it (`0f 01 fd` is
@@ -565,12 +576,63 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 /// # Safety
 /// `at`'s page is readable.
 unsafe fn instruction_bytes(at: usize) -> String {
-    let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+    // SAFETY: forwarded from caller.
+    let bytes = unsafe { instruction_slice_in_page(at) };
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// Retail 1.0.2.1 title image prefix (`PreparedImage` names it `victory-image-<blake3[..16]>.dll`).
+const RETAIL_IMAGE_PREFIX: &str = "victory-image-b99f876b74d4a77f";
+
+/// Guard so sibling thread stacks are dumped at most once for a title watchdog abort.
+static WATCHDOG_STACKS_DUMPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Recognizes the retail 1.0.2.1 title's hang watchdog abort: deliberate store
+/// to address 0 after 30 s without a frame heartbeat or a 300 s watched entry,
+/// either directly (`+0x2215c35`, `+0x2215da9`: `mov dword ptr [0], 0`) or via
+/// its GPU wait callback (`+0x23cf683`: `mov dword ptr [0], 0x4d8bd421`).
+fn title_watchdog_reason(
+    module: &str,
+    offset: usize,
+    code: &[u8],
+    written: Option<usize>,
+    rbx: u64,
+    rbp: u64,
+) -> Option<String> {
+    const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
+    let value: u32 = match offset {
+        0x23c_f683 => 0x4d8b_d421,
+        0x221_5c35 | 0x221_5da9 => 0,
+        _ => return None,
+    };
+    if written != Some(0) {
+        return None;
+    }
+    let lower = module.to_ascii_lowercase();
+    if !lower.starts_with(RETAIL_IMAGE_PREFIX) && lower != "game_scarlett_master.exe" {
+        return None;
+    }
+    let mut expected = [0u8; 11];
+    expected[..7].copy_from_slice(&STORE_TO_ZERO);
+    expected[7..].copy_from_slice(&value.to_le_bytes());
+    if !code.starts_with(&expected) {
+        return None;
+    }
+    let why = if rbx == 0 && rbp == 0 {
+        "no frame heartbeat for 30 s".to_owned()
+    } else {
+        format!("a watched entry 300 s old (countdown {rbp})")
+    };
+    let during = if value != 0 {
+        ", via the GPU wait handler (+0x23cf6a0)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "title hang watchdog: {why}{during}; the cause is the thread that stopped, not this one"
+    ))
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -639,6 +701,19 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         String::new()
     };
+    let watchdog = if code == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && p[0] == 1
+        && p[1] == 0
+    {
+        module_and_offset(at).and_then(|(module, offset)| {
+            // SAFETY: the CPU just executed the store instruction at `at`.
+            let bytes = unsafe { instruction_slice_in_page(at) };
+            title_watchdog_reason(&module, offset, &bytes, Some(p[1]), context.Rbx, context.Rbp)
+        })
+    } else {
+        None
+    };
     // Printed line by line (a fault while unwinding must not lose the
     // lines before it), and kept for the file.
     let mut text = String::new();
@@ -652,6 +727,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(why) = &watchdog {
+        line(format!("  {why}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -682,6 +760,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        if watchdog.is_some()
+            && !WATCHDOG_STACKS_DUMPED.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            eprintln!("VIctory: title hang watchdog triggered; every thread's stack:");
+            crate::stacks::dump_stacks();
+        }
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
@@ -1346,7 +1430,7 @@ pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
-fn module_of(address: usize) -> Option<String> {
+fn module_and_offset(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -1363,8 +1447,13 @@ fn module_of(address: usize) -> Option<String> {
     // SAFETY: `module` is a loaded module; the buffer length is passed.
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    let name = path.rsplit('\\').next().unwrap_or(&path).to_owned();
+    Some((name, address - module as usize))
+}
+
+fn module_of(address: usize) -> Option<String> {
+    let (name, offset) = module_and_offset(address)?;
+    Some(format!("{name}+{offset:#x}"))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory
@@ -2290,5 +2379,29 @@ mod tests {
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn title_watchdog_reason_identifies_retail_hang_aborts_only() {
+        let mov_zero = [0xc7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mov_magic = [0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xd4, 0x8b, 0x4d];
+        let img = "victory-image-b99f876b74d4a77f.dll";
+
+        let r30 = title_watchdog_reason(img, 0x221_5c35, &mov_zero, Some(0), 0, 0).unwrap();
+        assert!(r30.contains("title hang watchdog: no frame heartbeat for 30 s"), "{r30}");
+        assert!(!r30.contains("GPU wait handler"), "{r30}");
+
+        let r300 = title_watchdog_reason(img, 0x221_5da9, &mov_zero, Some(0), 1, 17).unwrap();
+        assert!(r300.contains("watched entry 300 s old (countdown 17)"), "{r300}");
+
+        let rgpu = title_watchdog_reason(img, 0x23c_f683, &mov_magic, Some(0), 0, 0).unwrap();
+        assert!(rgpu.contains("GPU wait handler (+0x23cf6a0)"), "{rgpu}");
+
+        // Reject wrong bytes, non-zero fault address, wrong offset, or unknown module.
+        assert!(title_watchdog_reason(img, 0x221_5c35, &mov_magic, Some(0), 0, 0).is_none());
+        assert!(title_watchdog_reason(img, 0x23c_f683, &mov_zero, Some(0), 0, 0).is_none());
+        assert!(title_watchdog_reason(img, 0x221_5c35, &mov_zero, Some(8), 0, 0).is_none());
+        assert!(title_watchdog_reason(img, 0x1234, &mov_zero, Some(0), 0, 0).is_none());
+        assert!(title_watchdog_reason("other.dll", 0x221_5c35, &mov_zero, Some(0), 0, 0).is_none());
     }
 }

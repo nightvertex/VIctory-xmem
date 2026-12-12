@@ -40,10 +40,19 @@ if [ -n "$data" ]; then
   sources=("$data")
   where=$data
 else
+  data_root=$root/local/data
+  if [ -f "$root/run.conf" ]; then
+    conf_data=$(sed -n 's/^DATA_DIR=//p' "$root/run.conf" | tail -n 1)
+    conf_data=${conf_data%\"}; conf_data=${conf_data#\"}
+    conf_data=${conf_data%\'}; conf_data=${conf_data#\'}
+    if [ -n "$conf_data" ]; then
+      data_root=${conf_data/#\~/$HOME}
+    fi
+  fi
   shopt -s nullglob
-  sources=("$root"/local/data/*)
+  sources=("$data_root"/*)
   shopt -u nullglob
-  where=$root/local/data
+  where=$data_root
 fi
 
 found=0
@@ -62,7 +71,7 @@ for src in "${sources[@]}"; do
   if [ -e "$out" ]; then
     out=$dest/victory-saves-$id-$(date +%Y%m%d-%H%M%S)-$$.tar.gz
   fi
-  if ! tar czf "$out.part" -C "$src" "${files[@]}"; then
+  if ! tar chzf "$out.part" -C "$src" "${files[@]}"; then
     rm -f "$out.part"
     echo "saves: backup of $src failed; not updating" >&2
     exit 1

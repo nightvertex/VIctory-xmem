@@ -37,6 +37,8 @@ pub mod detail;
 pub mod detour;
 pub mod dualsense;
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod fwpool;
 pub mod weather;
 pub mod haptics;
 pub mod keyboard_events;

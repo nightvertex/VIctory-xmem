@@ -5,16 +5,19 @@
 //! before patching.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Installs all applicable hooks for the executable identified by `blake3_hex`,
 /// mapped at `base`. Must be called before title code executes.
-pub fn install(blake3_hex: &str, base: usize) {
+pub fn install(blake3_hex: &str, base: usize, image_size: usize) {
     watchdog_heartbeat(blake3_hex, base);
     rain_height_range(blake3_hex, base);
     global_tables(blake3_hex, base);
+    global_cbuf_upload(blake3_hex, base);
     camera_source(blake3_hex, base);
     stream_band(blake3_hex, base);
+    fw_pool_guard(blake3_hex, base, image_size);
+    interior_pool_aabb(blake3_hex, base, image_size);
 }
 
 fn watchdog_heartbeat(blake3_hex: &str, base: usize) {
@@ -183,6 +186,92 @@ fn global_tables(blake3_hex: &str, base: usize) {
     }
 }
 
+static GLOBAL_CBUF_UPLOAD: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_CBUF_RING1: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_CBUF_RING1_READY: AtomicBool = AtomicBool::new(false);
+static GLOBAL_CBUF_RING1_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when `global_cbuf_upload(ctx, table, buf)` (`0x144e310f0`)
+/// would allocate `0x7fc` bytes from ring buffer pool 1 (`table != 0 && buf == 0`)
+/// before startup task `0x3e459916` (`0x140cc8170`) has finished initializing
+/// pool 1's backing base (`0x1477ae318`) and packed `(head, tail)` state
+/// (`0x1477ae348`).
+#[inline]
+fn should_skip_global_cbuf_upload(
+    table: u64,
+    buf: u64,
+    ring1_base: u64,
+    ring1_state: u64,
+) -> bool {
+    table != 0 && buf == 0 && (ring1_base == 0 || ring1_state == 0)
+}
+
+extern "system" fn global_cbuf_upload_guarded(ctx: u64, table: u64, buf: u64) -> u64 {
+    // SAFETY: relocated original `global_cbuf_upload` (`0x144e310f0`).
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_CBUF_UPLOAD.load(Ordering::Acquire)) };
+    // Fast path: inline (`table == 0`) and dedicated-buffer (`buf != 0`) paths
+    // never touch ring buffer pool 1; once pool 1 is initialized, it stays live
+    // for the rest of the process (`0x1426784d0` only rotates non-null buffers).
+    if table == 0 || buf != 0 || GLOBAL_CBUF_RING1_READY.load(Ordering::Acquire) {
+        return original(ctx, table, buf);
+    }
+    let base_addr = GLOBAL_CBUF_RING1[0].load(Ordering::Relaxed);
+    let state_addr = GLOBAL_CBUF_RING1[1].load(Ordering::Relaxed);
+    // SAFETY: verified retail 1.0.2.1 8-byte-aligned globals in mapped image.
+    // `0x140cc8170` writes `ring1_state` (`0x140cc8570`) before `ring1_base`
+    // (`0x140cc8616`), so reading `ring1_base` before an Acquire fence ensures
+    // pool 1 is completely initialized before latching `GLOBAL_CBUF_RING1_READY`.
+    let ring1_base = unsafe { (base_addr as *const u64).read_volatile() };
+    std::sync::atomic::fence(Ordering::Acquire);
+    let ring1_state = unsafe { (state_addr as *const u64).read_volatile() };
+    if should_skip_global_cbuf_upload(table, buf, ring1_base, ring1_state) {
+        let skipped = GLOBAL_CBUF_RING1_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped == 1 || skipped.is_power_of_two() {
+            tracing::info!(
+                skipped,
+                ring1_base = format_args!("{ring1_base:#x}"),
+                ring1_state = format_args!("{ring1_state:#x}"),
+                "hook: skipped early global constant buffer upload before ring pool 1 init"
+            );
+        }
+        return 0;
+    }
+    GLOBAL_CBUF_RING1_READY.store(true, Ordering::Release);
+    original(ctx, table, buf)
+}
+
+fn global_cbuf_upload(blake3_hex: &str, base: usize) {
+    let Some(cbuf) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.global_cbuf_upload)
+    else {
+        return;
+    };
+    GLOBAL_CBUF_RING1[0].store(base + cbuf.ring1_base, Ordering::Relaxed);
+    GLOBAL_CBUF_RING1[1].store(base + cbuf.ring1_state, Ordering::Relaxed);
+    GLOBAL_CBUF_RING1_READY.store(false, Ordering::Relaxed);
+    let f = &cbuf.upload;
+    // SAFETY: verified build hash, image mapped at `base`, title not running yet.
+    match unsafe {
+        victory_loader::detour::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            global_cbuf_upload_guarded as *const () as usize,
+            &GLOBAL_CBUF_UPLOAD,
+        )
+    } {
+        Ok(()) => tracing::debug!(
+            rva = format_args!("{:#x}", f.rva),
+            "hook: global_cbuf_upload guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            error = %e,
+            "hook: global_cbuf_upload guard not placed"
+        ),
+    }
+}
+
 static VIEWPORTS: OnceLock<(victory_game::hooks::Viewports, usize, u32)> = OnceLock::new();
 
 fn camera() -> Option<victory_hle::modules::fidelityfx::Camera> {
@@ -281,5 +370,209 @@ fn stream_band(blake3_hex: &str, base: usize) {
             error = %e,
             "hook: tex_stream_band_from_thresholds not replaced"
         ),
+    }
+}
+
+/// Installs the re-entrant `CRITICAL_SECTION` detour on `title+0x5247960`
+/// after verifying the exact 16-byte prologue (`VICTORY_NO_FWPOOL_GUARD=1` to disable).
+fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
+    let Some(f) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.fw_pool_guard) else {
+        tracing::debug!("hook: none for this build (fwPool race guard)");
+        return;
+    };
+    use victory_loader::fwpool::{InstallResult, NO_FWPOOL_GUARD_ENV};
+    // SAFETY: verified build hash (`blake3_hex`), mapped image of `image_size` bytes,
+    // title code not yet running.
+    match unsafe {
+        victory_loader::fwpool::install(base, image_size, f.rva, f.entry, f.rip_relative)
+    } {
+        InstallResult::DisabledByEnv => tracing::info!(
+            "hook: fwPool race guard at title+{:#x} disabled by {NO_FWPOOL_GUARD_ENV}",
+            f.rva
+        ),
+        InstallResult::OutOfBounds => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            image_size = format_args!("{image_size:#x}"),
+            "hook: fwPool race guard not placed: RVA outside image"
+        ),
+        InstallResult::PrologueMismatch => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            "hook: fwPool race guard not placed: 16-byte prologue mismatch"
+        ),
+        InstallResult::Placed => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            prologue_bytes = f.entry.len(),
+            "hook: fwPool 8-worker re-entrant CRITICAL_SECTION race guard placed"
+        ),
+        InstallResult::DetourFailed(e) => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            error = %e,
+            "hook: fwPool race guard detour failed"
+        ),
+    }
+}
+
+const INTERIOR_AABB_OFFSET: usize = 0x70;
+
+/// 16-byte aligned inverted AABB (`min > max`) returned only when an allocated
+/// slot in pool `0x149e58198` has a null `+0x188` pointer; `title+0x50e7337`
+/// checks `vcmpleps(min, max)` and skips the slot via `jne +0x50e73e6`.
+#[repr(C, align(16))]
+struct EmptyAabb {
+    min: [f32; 4],
+    max: [f32; 4],
+}
+
+static EMPTY_AABB: EmptyAabb = EmptyAabb {
+    min: [1.0, 1.0, 1.0, 0.0],
+    max: [-1.0, -1.0, -1.0, 0.0],
+};
+
+static INTERIOR_AABB_NULL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn interior_aabb_null_fallback() -> usize {
+    let skipped = INTERIOR_AABB_NULL_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped == 1 || skipped.is_power_of_two() {
+        tracing::info!(
+            skipped,
+            "hook: skipped null interior bounds pointer during pool scan (title+0x50e7329)"
+        );
+    }
+    (&raw const EMPTY_AABB) as usize
+}
+
+extern "system" fn interior_aabb_guarded(obj: usize) -> usize {
+    if obj != 0 {
+        return obj + INTERIOR_AABB_OFFSET;
+    }
+    interior_aabb_null_fallback()
+}
+
+fn interior_pool_aabb(blake3_hex: &str, base: usize, image_size: usize) {
+    let Some(spec) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.interior_pool_aabb)
+    else {
+        return;
+    };
+    if spec.aabb_offset != INTERIOR_AABB_OFFSET {
+        tracing::warn!(
+            expected = INTERIOR_AABB_OFFSET,
+            got = spec.aabb_offset,
+            "hook: interior pool AABB offset mismatch; skipped"
+        );
+        return;
+    }
+    let in_image = |rva: usize, len: usize| {
+        rva.checked_add(len).is_some_and(|end| end <= image_size)
+    };
+    if !in_image(spec.context_rva, spec.context_bytes.len())
+        || !in_image(spec.callee_rva, spec.callee_bytes.len())
+        || !in_image(spec.call.rva, spec.call.bytes.len())
+    {
+        tracing::warn!(
+            rva = format_args!("{:#x}", spec.call.rva),
+            image_size = format_args!("{image_size:#x}"),
+            "hook: interior pool AABB null guard not placed: RVA outside image"
+        );
+        return;
+    }
+    // SAFETY: `base..base + image_size` is the mapped title image; bounds verified above.
+    let (context_ok, callee_ok) = unsafe {
+        (
+            std::slice::from_raw_parts(
+                (base + spec.context_rva) as *const u8,
+                spec.context_bytes.len(),
+            ) == spec.context_bytes,
+            std::slice::from_raw_parts(
+                (base + spec.callee_rva) as *const u8,
+                spec.callee_bytes.len(),
+            ) == spec.callee_bytes,
+        )
+    };
+    if !context_ok || !callee_ok {
+        tracing::warn!(
+            rva = format_args!("{:#x}", spec.call.rva),
+            context_ok,
+            callee_ok,
+            "hook: interior pool AABB null guard bytes differ; skipped"
+        );
+        return;
+    }
+    // SAFETY: verified direct 5-byte `call rel32` site in mapped image; title not running yet.
+    match unsafe {
+        victory_loader::detour::call_site(
+            base + spec.call.rva,
+            &spec.call.bytes,
+            interior_aabb_guarded as *const () as usize,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", spec.call.rva),
+            "hook: interior pool AABB null guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", spec.call.rva),
+            error = %e,
+            "hook: interior pool AABB null guard not placed"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        EmptyAabb, INTERIOR_AABB_NULL_SKIPPED, INTERIOR_AABB_OFFSET, interior_aabb_guarded,
+        should_skip_global_cbuf_upload,
+    };
+
+    #[test]
+    fn interior_aabb_guard_preserves_nonzero_and_returns_inverted_aligned_aabb_on_null() {
+        let before = INTERIOR_AABB_NULL_SKIPPED.load(Ordering::Relaxed);
+        assert_eq!(interior_aabb_guarded(0x1234_5000), 0x1234_5000 + INTERIOR_AABB_OFFSET);
+        assert_eq!(INTERIOR_AABB_NULL_SKIPPED.load(Ordering::Relaxed), before);
+
+        let ptr = interior_aabb_guarded(0);
+        assert_eq!(ptr % 16, 0, "vmovaps requires 16-byte alignment");
+        assert_eq!(INTERIOR_AABB_NULL_SKIPPED.load(Ordering::Relaxed), before + 1);
+        // SAFETY: `ptr` points to static 16-byte-aligned `EMPTY_AABB`.
+        let aabb = unsafe { &*(ptr as *const EmptyAabb) };
+        // Mirrors `vcmpleps xmm0, min, max; vmovmskps eax, xmm0; not al; test al, 7`:
+        // every spatial axis must fail `min <= max` so `jne +0x50e73e6` skips the slot.
+        let mut mask = 0u8;
+        for i in 0..3 {
+            if aabb.min[i] <= aabb.max[i] {
+                mask |= 1 << i;
+            }
+        }
+        assert_eq!((!mask) & 0x7, 0x7);
+    }
+
+    #[test]
+    fn global_cbuf_upload_skips_only_uninitialized_ring1_table_uploads() {
+        // Inline upload (table == 0) never touches ring pool 1.
+        assert!(!should_skip_global_cbuf_upload(0, 0, 0, 0));
+        // Dedicated buffer upload (buf != 0, e.g. 0x140123950) never touches ring pool 1.
+        assert!(!should_skip_global_cbuf_upload(0x14f2_808a0, 0x15d6_00000, 0, 0));
+        // Uninitialized pool 1 (both zero) during early desc_global_table_bind_gfx_q(0x10).
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0, 0));
+        // Half-initialized pool 1 between 0x140cc8570 (ring1_state) and 0x140cc8616 (ring1_base).
+        assert!(should_skip_global_cbuf_upload(
+            0x14f2_808a0,
+            0,
+            0,
+            0x0120_0000u64 << 32
+        ));
+        // Degenerate zero state with non-zero base also skips safely.
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0x2000_0000, 0));
+        // Once pool 1 has both backing base and non-zero state, pass through normally.
+        assert!(!should_skip_global_cbuf_upload(
+            0x14f2_808a0,
+            0,
+            0x2000_0000,
+            0x0120_0000u64 << 32
+        ));
     }
 }

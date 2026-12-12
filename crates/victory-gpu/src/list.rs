@@ -1421,8 +1421,7 @@ pub(crate) struct CopyLocation {
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
-/// buffer filled at submission. Texture to buffer (read back) is not done
-/// yet.
+/// buffer filled at submission; texture to buffer through a readback.
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -1689,13 +1688,34 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) =
-        dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes)
-        .ok_or("a destination outside its buffer")?;
+    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    let extent = if host_box.is_some() {
+        // SAFETY: the title's non-null source box has six readable fields.
+        let [left, top, front, right, bottom, back] = unsafe { source_box.read() };
+        let extent = [
+            right.checked_sub(left).ok_or("an inverted source box")?,
+            bottom.checked_sub(top).ok_or("an inverted source box")?,
+            back.checked_sub(front).ok_or("an inverted source box")?,
+        ];
+        if extent.contains(&0) {
+            return Ok(());
+        }
+        Some(extent)
+    } else {
+        None
+    };
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let source_box_layout = extent.map(|extent| {
+        // SAFETY: the source subresource's host texture is held above.
+        let format = unsafe { texture.GetDesc() }.Format.0 as u32;
+        (format, extent)
+    });
+    let (footprint, size, layout) = dst
+        .footprint
+        .host_rows(source_box_layout)
+        .ok_or("an unsupported readback format or footprint")?;
+    let data = buffer_range(dst.resource, dst.footprint.offset, layout.title_bytes as u64)
+        .ok_or("a destination outside its buffer")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1709,11 +1729,11 @@ fn read_back(
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
+        let crate::resource::ReadBackLayout { row, rows, depth, .. } = layout;
         format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
+            "read back of {:?} sub {} into buffer {:?}+{:#x}: {depth} slices of {rows} rows of {row} bytes",
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
@@ -1731,7 +1751,7 @@ fn read_back(
         )
     };
     list.ran_buf_copy();
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, data, layout);
     Ok(())
 }
 

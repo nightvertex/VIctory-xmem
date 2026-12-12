@@ -98,10 +98,13 @@ def show_hardware_recommendations_dialog(
     display_settings: list[DisplaySetting],
     on_apply: Callable[[dict[str, str]], None],
     on_decline: Callable[[], None],
+    heading: str = "",
+    intro_override: str = "",
+    apply_label: str = "",
 ) -> None:
     """Show side-by-side hardware recommendations with explicit Apply or Decline choices."""
     dialog = Adw.Dialog(
-        title="Recommended Settings for Your Hardware",
+        title=heading or "Recommended Settings for Your Hardware",
         content_width=760,
         content_height=600,
     )
@@ -112,14 +115,15 @@ def show_hardware_recommendations_dialog(
 
     page = ResponsivePage()
     hw = plan.profile
+    intro_text = intro_override or (
+        f"Detected {hw.gpu.model} ({hw.gpu.arch.value}, {hw.gpu.vram_gb_label}), "
+        f"{hw.cpu.model}, {hw.ram_gb_label} RAM"
+        + (f", {hw.display_resolution}" if hw.display_resolution else "")
+        + ". Nothing is written to run.conf unless you click Apply."
+    )
     intro_group = Adw.PreferencesGroup(
         title=esc(plan.tier_label),
-        description=esc(
-            f"Detected {hw.gpu.model} ({hw.gpu.arch.value}, {hw.gpu.vram_gb_label}), "
-            f"{hw.cpu.model}, {hw.ram_gb_label} RAM"
-            + (f", {hw.display_resolution}" if hw.display_resolution else "")
-            + ". Nothing is written to run.conf unless you click Apply."
-        ),
+        description=esc(intro_text),
     )
     page.add(intro_group)
 
@@ -176,7 +180,7 @@ def show_hardware_recommendations_dialog(
     )
     decline_btn = Gtk.Button(label="Decline & Keep Current Settings")
     spacer = Gtk.Box(hexpand=True)
-    apply_btn = Gtk.Button(label="Apply Selected to run.conf")
+    apply_btn = Gtk.Button(label=apply_label or "Apply Selected to run.conf")
     apply_btn.add_css_class("suggested-action")
     if not plan.actionable_changes:
         apply_btn.set_sensitive(False)

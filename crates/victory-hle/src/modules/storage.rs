@@ -94,7 +94,7 @@ fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
     let mut used = 0;
     for entry in std::fs::read_dir(dir).map_err(at_dir)? {
         let entry = entry.map_err(at_dir)?;
-        let metadata = entry.metadata().map_err(|error| (entry.path(), error))?;
+        let metadata = std::fs::metadata(entry.path()).map_err(|error| (entry.path(), error))?;
         used += if metadata.is_dir() {
             used_bytes(&entry.path())?
         } else {

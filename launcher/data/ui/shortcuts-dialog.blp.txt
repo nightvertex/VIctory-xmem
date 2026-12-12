@@ -40,6 +40,11 @@ Adw.ShortcutsDialog shortcuts_dialog {
     }
 
     Adw.ShortcutsItem {
+      title: "Open Benchmarks";
+      accelerator: "<Control>b";
+    }
+
+    Adw.ShortcutsItem {
       title: "Search Settings";
       accelerator: "<Control>f";
     }
